@@ -89,8 +89,17 @@ export async function bootstrapOrganization(orgId: string, userId: string): Prom
   await audit({ orgId, actorId: userId, action: "ORG_BOOTSTRAP", entityType: "ORG", entityId: orgId });
 }
 
+function getCookieBase() {
+  return {
+    httpOnly: true,
+    sameSite: (env.COOKIE_SECURE ? "none" : "lax") as "none" | "lax",
+    secure: env.COOKIE_SECURE,
+    path: "/",
+  };
+}
+
 function setAuthCookies(res: Response, accessToken: string, refreshToken: string) {
-  const base = { httpOnly: true, sameSite: "lax" as const, secure: env.COOKIE_SECURE, path: "/" };
+  const base = getCookieBase();
   res.cookie(ACCESS_COOKIE, accessToken, { ...base, maxAge: 60 * 60 * 1000 });
   res.cookie(REFRESH_COOKIE, refreshToken, { ...base, maxAge: 30 * 24 * 60 * 60 * 1000 });
 }
@@ -173,6 +182,7 @@ authRouter.post(
     return res.json({
       ok: true,
       accessToken,
+      refreshToken,
       user: {
         id: user.id,
         email: user.email,
@@ -193,7 +203,8 @@ authRouter.post(
 authRouter.post(
   "/refresh",
   asyncHandler(async (req, res) => {
-    const token = req.cookies?.[REFRESH_COOKIE];
+    const bodyToken = typeof req.body?.refreshToken === "string" ? req.body.refreshToken.trim() : "";
+    const token = req.cookies?.[REFRESH_COOKIE] || bodyToken;
     if (!token) throw unauthorized("Refresh token missing");
     const decoded = verifyRefreshToken(token);
     if (!decoded) throw unauthorized("Invalid or expired refresh token");
@@ -233,6 +244,7 @@ authRouter.post(
     return res.json({
       ok: true,
       accessToken,
+      refreshToken: nextRefresh,
       user: {
         id: row.id,
         email: row.email,
@@ -247,9 +259,10 @@ authRouter.post(
 );
 
 authRouter.post("/logout", (_req, res) => {
-  res.clearCookie(ACCESS_COOKIE, { path: "/" });
-  res.clearCookie(REFRESH_COOKIE, { path: "/" });
-  res.clearCookie(VIEW_AS_COOKIE, { path: "/" });
+  const base = getCookieBase();
+  res.clearCookie(ACCESS_COOKIE, base);
+  res.clearCookie(REFRESH_COOKIE, base);
+  res.clearCookie(VIEW_AS_COOKIE, base);
   return res.json({ ok: true });
 });
 
@@ -274,14 +287,11 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     const body = readInput(viewAsSchema, req.body);
     if (!body.role || body.role === "CLEAR" || body.role === "OWNER") {
-      res.clearCookie(VIEW_AS_COOKIE, { path: "/" });
+      res.clearCookie(VIEW_AS_COOKIE, getCookieBase());
       return res.json({ ok: true, viewingAs: false, role: "OWNER" });
     }
     res.cookie(VIEW_AS_COOKIE, body.role, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: env.COOKIE_SECURE,
-      path: "/",
+      ...getCookieBase(),
       maxAge: 8 * 60 * 60 * 1000,
     });
     return res.json({ ok: true, viewingAs: true, role: body.role });
