@@ -128,12 +128,10 @@ runInTransaction('MillBooks Seed', async (client) => {
     console.log(`  ✓ Role: ${r.name} (${r.permissions.length} permissions)`);
   }
 
-  // 3. Default Users & Memberships
+  // 3. Default Super Admin (Owner) User & Membership
   const hash = await bcrypt.hash(DEMO_PASSWORD, 10);
   const users = [
-    { email: 'owner@millbooks.local', name: 'Mill Owner', phone: '01700000001', role: 'OWNER', roleName: 'Owner' },
-    { email: 'manager@millbooks.local', name: 'Mill Manager', phone: '01700000002', role: 'MANAGER', roleName: 'Manager' },
-    { email: 'accountant@millbooks.local', name: 'Chief Accountant', phone: '01700000003', role: 'MANAGER', roleName: 'Accountant' },
+    { email: 'owner@millbooks.com', name: 'Mill Owner', phone: '01700000001', role: 'OWNER', roleName: 'Owner' },
   ];
 
   for (const u of users) {
@@ -272,9 +270,7 @@ runInTransaction('MillBooks Seed', async (client) => {
   }
 
   console.log('\n✅ MillBooks Seed Complete!');
-  console.log(`🔑 Login Credentials (Password: ${DEMO_PASSWORD})`);
-  console.log('   Owner:      owner@millbooks.local');
-  console.log('   Manager:    manager@millbooks.local');
-  console.log('   Accountant: accountant@millbooks.local');
+  console.log(`🔑 Super Admin Login (Password: ${DEMO_PASSWORD})`);
+  console.log('   Owner:      owner@millbooks.com');
 });
 
