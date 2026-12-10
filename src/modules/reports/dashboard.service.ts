@@ -68,9 +68,10 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
        FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "invoiceDate" >= $2::date AND "invoiceDate" < $3::date`,
       [orgId, prevStartStr, monthStartStr]
     ),
-    query<{ amountPaisa: number; catName: string }>(
-      `SELECT e."amountPaisa", c."name" AS "catName" FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
-       WHERE e."organizationId" = $1 AND e."expenseDate" >= $2::date AND e."expenseDate" <= $3::date`,
+    query<{ amountPaisa: number; catName: string; direction: string }>(
+      `SELECT e."amountPaisa", c."name" AS "catName", c."direction"
+       FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
+       WHERE e."organizationId" = $1 AND c."direction" = 'EXPENSE' AND e."expenseDate" >= $2::date AND e."expenseDate" <= $3::date`,
       [orgId, monthStartStr, nowStr]
     ),
     queryOne<{ total: number }>(
@@ -106,7 +107,7 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
     ),
     query<{ duePaisa: number; investorName: string }>(
       `SELECT p."duePaisa", i."name" AS "investorName" FROM "InvestorPayout" p JOIN "Investor" i ON i."id" = p."investorId"
-       WHERE p."organizationId" = $1 AND p."status" IN ('DUE','PARTIAL','OVERDUE')`,
+       WHERE p."organizationId" = $1 AND i."status" = 'ACTIVE' AND p."status" IN ('DUE','PARTIAL','OVERDUE')`,
       [orgId]
     ),
     query<{ paidPaisa: number }>(
@@ -126,7 +127,11 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
        FROM "ProductionBatch" WHERE "organizationId" = $1 AND "batchDate" >= $2::date`,
       [orgId, monthStartStr]
     ),
-    query<any>(`SELECT * FROM "InvestorPayoutAgreement" WHERE "organizationId" = $1`, [orgId]),
+    query<any>(
+      `SELECT a.* FROM "InvestorPayoutAgreement" a JOIN "Investor" i ON i."id" = a."investorId"
+       WHERE a."organizationId" = $1 AND i."status" = 'ACTIVE'`,
+      [orgId]
+    ),
     query<{ key: string; value: string }>(`SELECT "key","value" FROM "AppSetting" WHERE "organizationId" = $1`, [orgId]),
     query<{ invoiceDate: string; totalPaisa: number; cogsPaisa: number }>(
       `SELECT "invoiceDate","totalPaisa","cogsPaisa" FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "invoiceDate" >= $2::date`,
@@ -136,8 +141,10 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
       `SELECT "purchaseDate","totalPaisa" FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "purchaseDate" >= $2::date`,
       [orgId, from12mStr]
     ),
-    query<{ expenseDate: string; amountPaisa: number }>(
-      `SELECT "expenseDate","amountPaisa" FROM "Expense" WHERE "organizationId" = $1 AND "expenseDate" >= $2::date`,
+    query<{ expenseDate: string; amountPaisa: number; direction: string }>(
+      `SELECT e."expenseDate", e."amountPaisa", c."direction"
+       FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
+       WHERE e."organizationId" = $1 AND e."expenseDate" >= $2::date`,
       [orgId, from12mStr]
     ),
     query<any>(`SELECT s."id", s."invoiceNo", s."totalPaisa", s."duePaisa", s."createdAt", c."name" AS "customerName" FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId" WHERE s."organizationId" = $1 ORDER BY s."createdAt" DESC LIMIT 6`, [orgId]),
@@ -281,8 +288,13 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
     const kd = dayKey(dt);
     const km = monthKey(dt);
     const amt = Number(e.amountPaisa);
-    if (dailyMap.has(kd)) { dailyMap.get(kd)!.expenses += amt; dailyMap.get(kd)!.profit -= amt; }
-    if (monthMap.has(km)) { monthMap.get(km)!.expenses += amt; monthMap.get(km)!.profit -= amt; }
+    if (e.direction === "INCOME") {
+      if (dailyMap.has(kd)) dailyMap.get(kd)!.profit += amt;
+      if (monthMap.has(km)) monthMap.get(km)!.profit += amt;
+    } else {
+      if (dailyMap.has(kd)) { dailyMap.get(kd)!.expenses += amt; dailyMap.get(kd)!.profit -= amt; }
+      if (monthMap.has(km)) { monthMap.get(km)!.expenses += amt; monthMap.get(km)!.profit -= amt; }
+    }
   }
 
   const activity = [

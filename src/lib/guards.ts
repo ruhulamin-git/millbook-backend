@@ -1,13 +1,15 @@
 import { newId, query, queryOne, type DbClient } from "./db";
 import { realtime } from "../realtime/socket";
 
-export async function requireOrgParty(tx: DbClient, orgId: string, partyId: string) {
+export async function requireOrgParty(tx: DbClient, orgId: string, partyId: string, allowInactive = false) {
   const party = await queryOne<Record<string, any>>(
-    `SELECT * FROM "Party" WHERE "id" = $1 AND "organizationId" = $2 AND "isActive" = true LIMIT 1`,
+    allowInactive
+      ? `SELECT * FROM "Party" WHERE "id" = $1 AND "organizationId" = $2 LIMIT 1`
+      : `SELECT * FROM "Party" WHERE "id" = $1 AND "organizationId" = $2 AND "isActive" = true LIMIT 1`,
     [partyId, orgId],
     tx
   );
-  if (!party) throw new Error("Party not found in your organization");
+  if (!party) throw new Error(allowInactive ? "Party not found in your organization" : "Active party not found in your organization");
   return party;
 }
 

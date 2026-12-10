@@ -12,6 +12,7 @@ import { audit } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, nonnegativePaisa, requireOrgAccount, requireOrgParty, requireOrgProducts } from "../../lib/guards";
 import { writeMovement } from "../../lib/inventory";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requireOwner, requirePermission } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
@@ -43,7 +44,87 @@ export async function voidSaleTx(
       createdById: input.userId,
     });
   }
-  if (Number(sale.paidPaisa) > 0 && sale.accountId) {
+  // 1. Reverse initial direct receipt(s) logged on this sale
+  const directTxns = await query<{ accountId: string; amountPaisa: number }>(
+    `SELECT "accountId", "amountPaisa"
+     FROM "AccountTransaction"
+     WHERE "organizationId" = $1 AND "referenceType" = 'SALE' AND "referenceId" = $2 AND "direction" = 1`,
+    [input.orgId, sale.id],
+    tx
+  );
+  for (const t of directTxns) {
+    const amt = Number(t.amountPaisa);
+    if (amt > 0 && t.accountId) {
+      await query(
+        `INSERT INTO "AccountTransaction" ("id","organizationId","accountId","txnDate","type","direction","amountPaisa","referenceType","referenceId","description","createdById")
+         VALUES ($1,$2,$3,CURRENT_DATE,'REVERSAL',-1,$4,'SALE_VOID',$5,$6,$7)`,
+        [newId(), input.orgId, t.accountId, amt, sale.id, `Void reversal ${sale.invoiceNo}`, input.userId],
+        tx
+      );
+    }
+  }
+
+  // 2. Reverse later payments allocated to this sale via Payments & Ledger (exact account per payment)
+  const allocations = await query<{
+    allocationId: string;
+    paymentId: string;
+    allocPaisa: number;
+    accountId: string | null;
+    paymentAmountPaisa: number;
+    paymentNotes: string | null;
+  }>(
+    `SELECT pa."id" AS "allocationId", pa."paymentId", pa."amountPaisa" AS "allocPaisa",
+            p."accountId", p."amountPaisa" AS "paymentAmountPaisa", p."notes" AS "paymentNotes"
+     FROM "PaymentAllocation" pa
+     JOIN "Payment" p ON p."id" = pa."paymentId"
+     WHERE pa."saleId" = $1 AND p."organizationId" = $2`,
+    [sale.id, input.orgId],
+    tx
+  );
+
+  const allocByPayment = new Map<
+    string,
+    { totalAlloc: number; paymentAmount: number; accountId: string | null; notes: string | null; allocationIds: string[] }
+  >();
+  for (const a of allocations) {
+    const amt = Number(a.allocPaisa);
+    const cur = allocByPayment.get(a.paymentId) ?? {
+      totalAlloc: 0,
+      paymentAmount: Number(a.paymentAmountPaisa),
+      accountId: a.accountId,
+      notes: a.paymentNotes,
+      allocationIds: [],
+    };
+    cur.totalAlloc += amt;
+    cur.allocationIds.push(a.allocationId);
+    allocByPayment.set(a.paymentId, cur);
+  }
+
+  for (const [paymentId, info] of allocByPayment.entries()) {
+    if (info.totalAlloc > 0 && info.accountId) {
+      await query(
+        `INSERT INTO "AccountTransaction" ("id","organizationId","accountId","txnDate","type","direction","amountPaisa","referenceType","referenceId","description","createdById")
+         VALUES ($1,$2,$3,CURRENT_DATE,'REVERSAL',-1,$4,'SALE_VOID',$5,$6,$7)`,
+        [newId(), input.orgId, info.accountId, info.totalAlloc, sale.id, `Void reversal ${sale.invoiceNo} (payment ${paymentId.slice(0, 8)})`, input.userId],
+        tx
+      );
+    }
+    await query(`DELETE FROM "PaymentAllocation" WHERE "id" = ANY($1::text[])`, [info.allocationIds], tx);
+    const remainingPayment = info.paymentAmount - info.totalAlloc;
+    if (remainingPayment <= 0) {
+      await query(`DELETE FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [paymentId, input.orgId], tx);
+    } else {
+      const note = [info.notes, `Adjusted -৳${(info.totalAlloc / 100).toFixed(2)} due to void ${sale.invoiceNo}`].filter(Boolean).join(" | ");
+      await query(
+        `UPDATE "Payment" SET "amountPaisa" = $1, "notes" = $2 WHERE "id" = $3 AND "organizationId" = $4`,
+        [remainingPayment, note, paymentId, input.orgId],
+        tx
+      );
+    }
+  }
+
+  // 3. Legacy fallback if a pre-existing sale had paidPaisa & accountId without an AccountTransaction row
+  if (directTxns.length === 0 && allocations.length === 0 && Number(sale.paidPaisa) > 0 && sale.accountId) {
     await query(
       `INSERT INTO "AccountTransaction" ("id","organizationId","accountId","txnDate","type","direction","amountPaisa","referenceType","referenceId","description","createdById")
        VALUES ($1,$2,$3,CURRENT_DATE,'REVERSAL',-1,$4,'SALE_VOID',$5,$6,$7)`,
@@ -51,7 +132,8 @@ export async function voidSaleTx(
       tx
     );
   }
-  await query(`UPDATE "Sale" SET "status" = 'VOID', "duePaisa" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $1`, [sale.id], tx);
+
+  await query(`UPDATE "Sale" SET "status" = 'VOID', "paidPaisa" = 0, "duePaisa" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $1`, [sale.id], tx);
   return { ...sale, items };
 }
 
@@ -63,23 +145,53 @@ salesRouter.get(
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
     const dateFilter = getDateFilter(q);
+    const orgId = req.authUser.orgId;
+    const { page, limit, offset } = parsePagination(q, 100, 500);
     const conds = [`s."organizationId" = $1`];
-    const params: unknown[] = [req.authUser.orgId];
+    const params: unknown[] = [orgId];
 
     if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`s."invoiceDate" >= $${params.length}::date`); }
     if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`s."invoiceDate" <= $${params.length}::date`); }
     if (q.customerId) { params.push(q.customerId); conds.push(`s."customerId" = $${params.length}`); }
-    if (q.status) { params.push(q.status); conds.push(`s."status" = $${params.length}::"DocStatus"`); }
-    params.push(Math.min(Number(q.limit) || 100, 500));
+    if (q.status === "DUE") {
+      conds.push(`s."status" = 'FINAL' AND s."duePaisa" > 0`);
+    } else if (q.status && q.status !== "ALL") {
+      params.push(q.status);
+      conds.push(`s."status" = $${params.length}::"DocStatus"`);
+    }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(s."invoiceNo" ILIKE ${s} OR c."name" ILIKE ${s} OR c."code" ILIKE ${s})`);
+    }
 
-    const sales = await query<any>(
-      `SELECT s.*, c."name" AS "customerName", c."code" AS "customerCode", c."slug" AS "customerSlug"
-       FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId"
-       WHERE ${conds.join(" AND ")}
-       ORDER BY s."invoiceDate" DESC, s."createdAt" DESC
-       LIMIT $${params.length}`,
-      params
-    );
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [sales, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT s.*, c."name" AS "customerName", c."code" AS "customerCode", c."slug" AS "customerSlug"
+         FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY s."invoiceDate" DESC, s."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+      queryOne<{ totalSalesPaisa: number; totalCollectedPaisa: number; totalDuePaisa: number; totalMarginPaisa: number; finalCount: number }>(
+        `SELECT COALESCE(SUM(CASE WHEN s."status" = 'FINAL' THEN s."totalPaisa" ELSE 0 END), 0) AS "totalSalesPaisa",
+                COALESCE(SUM(CASE WHEN s."status" = 'FINAL' THEN s."paidPaisa" ELSE 0 END), 0) AS "totalCollectedPaisa",
+                COALESCE(SUM(CASE WHEN s."status" = 'FINAL' THEN s."duePaisa" ELSE 0 END), 0) AS "totalDuePaisa",
+                COALESCE(SUM(CASE WHEN s."status" = 'FINAL' THEN (s."totalPaisa" - s."cogsPaisa") ELSE 0 END), 0) AS "totalMarginPaisa",
+                COUNT(*) FILTER (WHERE s."status" = 'FINAL')::int AS "finalCount"
+         FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId"
+         WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
 
     const ids = sales.map((s) => s.id);
     const items = ids.length
@@ -103,6 +215,14 @@ salesRouter.get(
           items: itemsMap.get(s.id) ?? [],
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? sales.length), page, limit),
+      summary: {
+        totalSalesPaisa: Number(summaryRow?.totalSalesPaisa ?? 0),
+        totalCollectedPaisa: Number(summaryRow?.totalCollectedPaisa ?? 0),
+        totalDuePaisa: Number(summaryRow?.totalDuePaisa ?? 0),
+        totalMarginPaisa: Number(summaryRow?.totalMarginPaisa ?? 0),
+        finalCount: Number(summaryRow?.finalCount ?? 0),
+      },
     });
   })
 );
@@ -111,16 +231,42 @@ salesRouter.get(
   "/returns",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const returns = await query<any>(
-      `SELECT sr.*, c."name" AS "customerName", s."invoiceNo"
-       FROM "SalesReturn" sr
-       LEFT JOIN "Party" c ON c."id" = sr."customerId"
-       LEFT JOIN "Sale" s ON s."id" = sr."saleId"
-       WHERE sr."organizationId" = $1
-       ORDER BY sr."returnDate" DESC, sr."createdAt" DESC
-       LIMIT 100`,
-      [req.authUser.orgId]
-    );
+    const q = req.query as Record<string, string | undefined>;
+    const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 100, 500);
+    const conds = [`sr."organizationId" = $1`];
+    const params: unknown[] = [req.authUser.orgId];
+
+    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`sr."returnDate" >= $${params.length}::date`); }
+    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`sr."returnDate" <= $${params.length}::date`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(COALESCE(c."name",'') ILIKE ${s} OR COALESCE(s."invoiceNo",'') ILIKE ${s} OR COALESCE(sr."reason",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [returns, countRow] = await Promise.all([
+      query<any>(
+        `SELECT sr.*, c."name" AS "customerName", s."invoiceNo"
+         FROM "SalesReturn" sr
+         LEFT JOIN "Party" c ON c."id" = sr."customerId"
+         LEFT JOIN "Sale" s ON s."id" = sr."saleId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY sr."returnDate" DESC, sr."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total
+         FROM "SalesReturn" sr
+         LEFT JOIN "Party" c ON c."id" = sr."customerId"
+         LEFT JOIN "Sale" s ON s."id" = sr."saleId"
+         WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
     return res.json({
       returns: returns.map((r) =>
         serialize({
@@ -130,6 +276,7 @@ salesRouter.get(
           sale: r.invoiceNo ? { id: r.saleId, invoiceNo: r.invoiceNo } : null,
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? returns.length), page, limit),
     });
   })
 );
@@ -150,10 +297,12 @@ salesRouter.post(
       if (data.customerId) await requireOrgParty(tx, orgId, data.customerId);
 
       let sale: any = null;
+      const saleItemCostMap = new Map<string, number>();
       if (data.saleId) {
         sale = await queryOne<any>(`SELECT * FROM "Sale" WHERE "id" = $1 AND "organizationId" = $2 AND "status" = 'FINAL'`, [data.saleId, orgId], tx);
         if (!sale || (data.customerId && sale.customerId !== data.customerId)) throw new Error("Sale not found");
         const saleItems = await query<any>(`SELECT * FROM "SaleItem" WHERE "saleId" = $1`, [sale.id], tx);
+        for (const si of saleItems) saleItemCostMap.set(si.productId, Number(si.unitCostPaisa ?? 0));
         const priorItems = await query<{ productId: string; sumKg: number }>(
           `SELECT sri."productId", COALESCE(SUM(sri."baseKg"),0) AS "sumKg"
            FROM "SalesReturnItem" sri JOIN "SalesReturn" sr ON sr."id" = sri."salesReturnId"
@@ -190,7 +339,12 @@ salesRouter.post(
           tx
         );
         const avail = bal ? Number(bal.qtyBaseKg) : 0;
-        const avg = avail > 0 && bal ? Math.round(Number(bal.valuePaisa) / avail) : 0;
+        const origSaleCost = saleItemCostMap.get(it.productId) ?? 0;
+        let avg = origSaleCost > 0 ? origSaleCost : avail > 0 && bal ? Math.round(Number(bal.valuePaisa) / avail) : 0;
+        if (avg <= 0) {
+          const prod = await queryOne<{ defaultRatePaisa: number }>(`SELECT "defaultRatePaisa" FROM "Product" WHERE "id" = $1`, [it.productId], tx);
+          avg = Number(prod?.defaultRatePaisa ?? 0);
+        }
         await query(
           `INSERT INTO "SalesReturnItem" ("id","salesReturnId","productId","baseKg","valuePaisa","unitCostPaisa") VALUES ($1,$2,$3,$4,$5,$6)`,
           [newId(), retId, it.productId, it.qtyKg, Math.round(it.amountTaka * 100), avg],
@@ -219,6 +373,66 @@ salesRouter.post(
     realtime.emitDashboardUpdated({ orgId, entityType: "SALE", entityId: ret.id, action: "updated" });
     realtime.emitStockUpdated({ orgId, productIds: data.items.map((i) => i.productId), reason: "RETURN_IN" });
     return res.status(201).json({ ok: true, salesReturn: serialize(ret) });
+  })
+);
+
+salesRouter.delete(
+  "/returns/:id",
+  requireOwner,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const userId = req.authUser.id;
+
+    const { ret, productIds } = await withTransaction(async (tx) => {
+      const existing = await queryOne<any>(`SELECT * FROM "SalesReturn" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId], tx);
+      if (!existing) throw notFound("Sales return not found");
+      await assertDateUnlocked(orgId, String(existing.returnDate).slice(0, 10));
+
+      const items = await query<any>(`SELECT * FROM "SalesReturnItem" WHERE "salesReturnId" = $1`, [existing.id], tx);
+      const pids: string[] = [];
+      for (const it of items) {
+        const bal = await queryOne<{ qtyBaseKg: number }>(
+          `SELECT "qtyBaseKg" FROM "InventoryBalance" WHERE "organizationId" = $1 AND "productId" = $2`,
+          [orgId, it.productId],
+          tx
+        );
+        const avail = bal ? Number(bal.qtyBaseKg) : 0;
+        if (Number(it.baseKg) > avail + 1e-9) {
+          throw new Error("Cannot delete return: returned stock has already been sold");
+        }
+        await writeMovement(tx, {
+          orgId,
+          productId: it.productId,
+          qtyBaseKg: -Number(it.baseKg),
+          unitCostPaisa: Number(it.unitCostPaisa ?? 0),
+          type: "REVERSAL",
+          referenceType: "SALES_RETURN_DELETE",
+          referenceId: existing.id,
+          createdById: userId,
+        });
+        pids.push(it.productId);
+      }
+
+      if (existing.saleId) {
+        const sale = await queryOne<any>(`SELECT * FROM "Sale" WHERE "id" = $1 AND "organizationId" = $2 AND "status" = 'FINAL'`, [existing.saleId, orgId], tx);
+        if (sale) {
+          const maxRestore = Math.max(0, Number(sale.totalPaisa) - Number(sale.paidPaisa) - Number(sale.duePaisa));
+          const restore = Math.min(Number(existing.amountPaisa), maxRestore);
+          if (restore > 0) {
+            await query(`UPDATE "Sale" SET "duePaisa" = "duePaisa" + $1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $2`, [restore, sale.id], tx);
+          }
+        }
+      }
+
+      await query(`DELETE FROM "SalesReturn" WHERE "id" = $1 AND "organizationId" = $2`, [existing.id, orgId], tx);
+      return { ret: existing, productIds: [...new Set(pids)] };
+    });
+
+    await audit({ orgId, actorId: userId, action: "SALES_RETURN_DELETE", entityType: "SALES_RETURN", entityId: ret.id, oldJson: serialize(ret) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "SALE", entityId: ret.id, action: "deleted" });
+    if (productIds.length) realtime.emitStockUpdated({ orgId, productIds, reason: "SALES_RETURN_DELETE" });
+    return res.json({ ok: true, id: ret.id });
   })
 );
 
@@ -296,6 +510,7 @@ salesRouter.post(
 
       let subtotal = 0, itemDisc = 0, cogs = 0;
       const norm: Array<{ productId: string; qty: number; unitCode: string; baseKg: number; ratePaisa: number; disc: number; line: number; unitCost: number; tracked: boolean }> = [];
+      const requestedKgByProduct = new Map<string, number>();
 
       for (const it of data.items) {
         const baseKg = toBaseKg(it.qty, it.unitCode, it.unitCode.toLowerCase() === "bag" ? bagById.get(it.productId) ?? 50 : undefined);
@@ -308,7 +523,10 @@ salesRouter.post(
             )
           : null;
         const avail = bal ? Number(bal.qtyBaseKg) : 0;
-        if (tracked && baseKg > avail) throw new Error(`Insufficient stock for product (have ${avail} kg)`);
+        const prevReq = requestedKgByProduct.get(it.productId) ?? 0;
+        const nextReq = prevReq + baseKg;
+        if (tracked && nextReq > avail) throw new Error(`Insufficient stock for product (have ${avail} kg, requested ${nextReq} kg)`);
+        requestedKgByProduct.set(it.productId, nextReq);
         const avgCost = tracked && avail > 0 ? Math.round(Number(bal!.valuePaisa) / avail) : 0;
         const ratePaisa = Math.round(it.ratePerKg * 100);
         const disc = Math.round((it.discountTaka ?? 0) * 100);
@@ -344,7 +562,8 @@ salesRouter.post(
           [orgId, data.customerId],
           tx
         );
-        const outstanding = Number(prior?.sumDue ?? 0) + due;
+        const openingReceivable = !customer.openingIsPayable ? Number(customer.openingPaisa ?? 0) : 0;
+        const outstanding = openingReceivable + Number(prior?.sumDue ?? 0) + due;
         if (outstanding > Number(customer.creditLimitPaisa)) {
           const setting = await queryOne<{ value: string }>(`SELECT "value" FROM "AppSetting" WHERE "organizationId" = $1 AND "key" = 'CREDIT_CHECK'`, [orgId], tx);
           const alert = await queryOne<any>(

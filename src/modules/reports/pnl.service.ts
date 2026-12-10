@@ -76,13 +76,13 @@ export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<P
       query<any>(`SELECT * FROM "Product" WHERE "organizationId" = $1`, [orgId]),
       query<{ productId: string; sumCost: number }>(
         `SELECT "productId", COALESCE(SUM("totalCostPaisa"),0) AS "sumCost" FROM "InventoryMovement"
-         WHERE "organizationId" = $1 AND "moveDate" < $2::timestamp GROUP BY "productId"`,
-        [orgId, period.start.toISOString()]
+         WHERE "organizationId" = $1 AND "moveDate"::date < $2::date GROUP BY "productId"`,
+        [orgId, startStr]
       ),
       query<{ productId: string; sumCost: number }>(
         `SELECT "productId", COALESCE(SUM("totalCostPaisa"),0) AS "sumCost" FROM "InventoryMovement"
-         WHERE "organizationId" = $1 AND "moveDate" <= $2::timestamp GROUP BY "productId"`,
-        [orgId, period.end.toISOString()]
+         WHERE "organizationId" = $1 AND "moveDate"::date <= $2::date GROUP BY "productId"`,
+        [orgId, endStr]
       ),
       queryOne<{ value: string }>(`SELECT "value" FROM "AppSetting" WHERE "organizationId" = $1 AND "key" = 'TAX_RATE_PCT'`, [orgId]),
     ]);

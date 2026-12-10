@@ -3,8 +3,10 @@ import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { readInput } from "../../domain/api-input";
 import { canApproveCorrection, canMutate, canRequestCorrection, canViewAudit } from "../../domain/permissions";
 import { alertAckSchema, correctionDecisionSchema, correctionRequestSchema } from "../../domain/schemas";
+import { getDateFilter } from "../../domain/date-filter";
 import { audit, notifyOwner } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requirePermission } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
@@ -39,18 +41,46 @@ governanceRouter.get(
   "/corrections",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const rows = await query<any>(
-      `SELECT c.*,
-              ru."name" AS "reqName", ru."email" AS "reqEmail",
-              rv."name" AS "revName", rv."email" AS "revEmail"
-       FROM "CorrectionRequest" c
-       JOIN "User" ru ON ru."id" = c."requestedById"
-       LEFT JOIN "User" rv ON rv."id" = c."reviewerId"
-       WHERE c."organizationId" = $1
-       ORDER BY c."requestDate" DESC
-       LIMIT 100`,
-      [req.authUser.orgId]
-    );
+    const q = req.query as Record<string, string | undefined>;
+    const orgId = req.authUser.orgId;
+    const { page, limit, offset } = parsePagination(q, 100, 500);
+    const conds = [`c."organizationId" = $1`];
+    const params: unknown[] = [orgId];
+    if (q.status && q.status !== "ALL") { params.push(q.status); conds.push(`c."status" = $${params.length}::"CorrectionStatus"`); }
+    if (q.entityType && q.entityType !== "ALL") { params.push(q.entityType); conds.push(`c."entityType" = $${params.length}`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(c."entityId" ILIKE ${s} OR c."reason" ILIKE ${s} OR ru."name" ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT c.*,
+                ru."name" AS "reqName", ru."email" AS "reqEmail",
+                rv."name" AS "revName", rv."email" AS "revEmail"
+         FROM "CorrectionRequest" c
+         JOIN "User" ru ON ru."id" = c."requestedById"
+         LEFT JOIN "User" rv ON rv."id" = c."reviewerId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY c."requestDate" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "CorrectionRequest" c JOIN "User" ru ON ru."id" = c."requestedById" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+      queryOne<{ pendingCount: number; approvedCount: number; rejectedCount: number }>(
+        `SELECT COUNT(*) FILTER (WHERE "status" = 'PENDING')::int AS "pendingCount",
+                COUNT(*) FILTER (WHERE "status" = 'APPROVED')::int AS "approvedCount",
+                COUNT(*) FILTER (WHERE "status" = 'REJECTED')::int AS "rejectedCount"
+         FROM "CorrectionRequest" WHERE "organizationId" = $1`,
+        [orgId]
+      ),
+    ]);
     return res.json({
       corrections: rows.map((c) =>
         serialize({
@@ -61,6 +91,12 @@ governanceRouter.get(
           reviewer: c.reviewerId ? { id: c.reviewerId, name: c.revName, email: c.revEmail } : null,
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
+      summary: {
+        pendingCount: Number(summaryRow?.pendingCount ?? 0),
+        approvedCount: Number(summaryRow?.approvedCount ?? 0),
+        rejectedCount: Number(summaryRow?.rejectedCount ?? 0),
+      },
     });
   })
 );
@@ -116,19 +152,46 @@ governanceRouter.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
+    const orgId = req.authUser.orgId;
+    const { page, limit, offset } = parsePagination(q, 150, 500);
     const conds = [`a."organizationId" = $1`];
-    const params: unknown[] = [req.authUser.orgId];
-    if (q.status) { params.push(q.status); conds.push(`a."status" = $${params.length}::"AlertStatus"`); }
-    if (q.severity) { params.push(q.severity); conds.push(`a."severity" = $${params.length}::"AlertSeverity"`); }
-    const rows = await query<any>(
-      `SELECT a.*, u."name" AS "ackName"
-       FROM "Alert" a LEFT JOIN "User" u ON u."id" = a."acknowledgedById"
-       WHERE ${conds.join(" AND ")}
-       ORDER BY a."createdAt" DESC LIMIT 150`,
-      params
-    );
+    const params: unknown[] = [orgId];
+    if (q.status && q.status !== "ALL") { params.push(q.status); conds.push(`a."status" = $${params.length}::"AlertStatus"`); }
+    if (q.severity && q.severity !== "ALL") { params.push(q.severity); conds.push(`a."severity" = $${params.length}::"AlertSeverity"`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(a."title" ILIKE ${s} OR a."message" ILIKE ${s} OR a."type" ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT a.*, u."name" AS "ackName"
+         FROM "Alert" a LEFT JOIN "User" u ON u."id" = a."acknowledgedById"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY a."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "Alert" a WHERE ${conds.join(" AND ")}`, countParams),
+      queryOne<{ openCritical: number; openWarning: number; acknowledged: number }>(
+        `SELECT COUNT(*) FILTER (WHERE "status" = 'OPEN' AND "severity" = 'CRITICAL')::int AS "openCritical",
+                COUNT(*) FILTER (WHERE "status" = 'OPEN' AND "severity" = 'WARNING')::int AS "openWarning",
+                COUNT(*) FILTER (WHERE "status" <> 'OPEN')::int AS "acknowledged"
+         FROM "Alert" WHERE "organizationId" = $1`,
+        [orgId]
+      ),
+    ]);
     return res.json({
       alerts: rows.map((a) => serialize({ ...a, acknowledgedBy: a.acknowledgedById ? { id: a.acknowledgedById, name: a.ackName } : null })),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
+      summary: {
+        openCritical: Number(summaryRow?.openCritical ?? 0),
+        openWarning: Number(summaryRow?.openWarning ?? 0),
+        acknowledged: Number(summaryRow?.acknowledged ?? 0),
+      },
     });
   })
 );
@@ -177,18 +240,36 @@ governanceRouter.get(
   requirePermission(canViewAudit, "Owner only"),
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
+    const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 200, 500);
     const conds = [`l."organizationId" = $1`];
     const params: unknown[] = [req.authUser.orgId];
-    if (q.action) { params.push(q.action); conds.push(`l."action" = $${params.length}`); }
-    if (q.entityType) { params.push(q.entityType); conds.push(`l."entityType" = $${params.length}`); }
-    params.push(Math.min(Number(q.limit) || 200, 500));
-    const rows = await query<any>(
-      `SELECT l.*, u."name" AS "actorName", u."email" AS "actorEmail"
-       FROM "AuditLog" l LEFT JOIN "User" u ON u."id" = l."actorId"
-       WHERE ${conds.join(" AND ")}
-       ORDER BY l."createdAt" DESC LIMIT $${params.length}`,
-      params
-    );
+    if (q.action && q.action !== "ALL") { params.push(q.action); conds.push(`l."action" = $${params.length}`); }
+    if (q.entityType && q.entityType !== "ALL") { params.push(q.entityType); conds.push(`l."entityType" = $${params.length}`); }
+    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString()); conds.push(`l."createdAt" >= $${params.length}::timestamptz`); }
+    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString()); conds.push(`l."createdAt" <= $${params.length}::timestamptz`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(l."action" ILIKE ${s} OR l."entityType" ILIKE ${s} OR COALESCE(l."entityId",'') ILIKE ${s} OR COALESCE(u."name",'') ILIKE ${s} OR COALESCE(l."reason",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow] = await Promise.all([
+      query<any>(
+        `SELECT l.*, u."name" AS "actorName", u."email" AS "actorEmail"
+         FROM "AuditLog" l LEFT JOIN "User" u ON u."id" = l."actorId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY l."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "AuditLog" l LEFT JOIN "User" u ON u."id" = l."actorId" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
     return res.json({
       logs: rows.map((l) =>
         serialize({
@@ -198,6 +279,7 @@ governanceRouter.get(
           actor: l.actorId ? { id: l.actorId, name: l.actorName, email: l.actorEmail } : null,
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
     });
   })
 );

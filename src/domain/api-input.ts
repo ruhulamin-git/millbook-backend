@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { nullablePhoneSchema, optionalPhoneSchema } from "./schemas";
 
 const id = z.string().min(1);
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
@@ -56,13 +57,22 @@ export const payoutInput = z.object({
 });
 export const investorCreateInput = z.object({
   name: z.string().trim().min(2).max(100),
-  phone: optionalText,
+  phone: optionalPhoneSchema,
   address: optionalText,
   notes: optionalText,
   type: z.enum(["PARTNER_INVESTOR", "INVESTOR"]).optional(),
+  status: z.enum(["ACTIVE", "INACTIVE"]).optional(),
   initialInvestmentTaka: money.optional(),
   monthlyPayoutTaka: money.optional(),
   investmentDate: date.optional(),
+});
+export const investorUpdateInput = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  phone: nullablePhoneSchema,
+  address: z.string().trim().max(300).nullable().optional(),
+  notes: z.string().trim().max(2000).nullable().optional(),
+  type: z.enum(["PARTNER_INVESTOR", "INVESTOR"]).optional(),
+  status: z.enum(["ACTIVE", "INACTIVE"]).optional(),
 });
 export const investorDeleteInput = z.object({ investorId: id });
 export const returnInput = z.object({

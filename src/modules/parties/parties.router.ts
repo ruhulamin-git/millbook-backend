@@ -6,6 +6,7 @@ import { canMutate, PERMISSION_KEYS } from "../../domain/permissions";
 import { createPartySchema, updatePartySchema } from "../../domain/schemas";
 import { audit } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
@@ -69,54 +70,109 @@ partiesRouter.get(
   "/parties",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const { type, search, limit } = req.query as Record<string, string | undefined>;
+    const q = req.query as Record<string, string | undefined>;
+    const { type, search, status } = q;
     const term = search?.trim() ?? "";
     const orgId = req.authUser.orgId;
+    const { page, limit, offset } = parsePagination(q, 200, 500);
 
-    const conds = [`"organizationId" = $1`];
-    const params: unknown[] = [orgId];
-    if (type === "CUSTOMER") conds.push(`"type" IN ('CUSTOMER', 'BOTH')`);
-    else if (type === "SUPPLIER") conds.push(`"type" IN ('SUPPLIER', 'BOTH')`);
+    const baseConds = [`p."organizationId" = $1`];
+    const baseParams: unknown[] = [orgId];
+    if (type === "CUSTOMER") baseConds.push(`p."type" IN ('CUSTOMER', 'BOTH')`);
+    else if (type === "SUPPLIER") baseConds.push(`p."type" IN ('SUPPLIER', 'BOTH')`);
+
+    const conds = [...baseConds];
+    const params: unknown[] = [...baseParams];
+
+    if (status === "ACTIVE") conds.push(`p."isActive" = true`);
+    else if (status === "INACTIVE") conds.push(`p."isActive" = false`);
+    else if (status === "DUE") conds.push(`COALESCE(sd."receivablePaisa", 0) > 0`);
+    else if (status === "PAYABLE") conds.push(`COALESCE(pd."payablePaisa", 0) > 0`);
 
     if (term) {
       params.push(`%${term}%`);
       const p = `$${params.length}`;
-      conds.push(`("name" ILIKE ${p} OR "phone" ILIKE ${p} OR "code" ILIKE ${p} OR "shopName" ILIKE ${p})`);
+      conds.push(`(p."name" ILIKE ${p} OR p."phone" ILIKE ${p} OR p."code" ILIKE ${p} OR p."shopName" ILIKE ${p} OR p."area" ILIKE ${p})`);
     }
-    const take = Math.min(Number(limit) || 200, 500);
-    params.push(take);
 
-    const [parties, saleDues, purchaseDues] = await Promise.all([
-      query<any>(`SELECT * FROM "Party" WHERE ${conds.join(" AND ")} ORDER BY "createdAt" DESC LIMIT $${params.length}`, params),
-      query<{ customerId: string; totalSalesPaisa: number; receivablePaisa: number; salesCount: number }>(
-        `SELECT "customerId", COALESCE(SUM("totalPaisa"),0) AS "totalSalesPaisa", COALESCE(SUM("duePaisa"),0) AS "receivablePaisa", COUNT(*)::int AS "salesCount"
-         FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "customerId"`,
-        [orgId]
+    const fromJoin = `
+      FROM "Party" p
+      LEFT JOIN (
+        SELECT "customerId", COALESCE(SUM("totalPaisa"),0) AS "totalSalesPaisa", COALESCE(SUM("duePaisa"),0) AS "receivablePaisa", COUNT(*)::int AS "salesCount"
+        FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "customerId"
+      ) sd ON sd."customerId" = p."id"
+      LEFT JOIN (
+        SELECT "supplierId", COALESCE(SUM("totalPaisa"),0) AS "totalPurchasesPaisa", COALESCE(SUM("duePaisa"),0) AS "payablePaisa", COUNT(*)::int AS "purchasesCount"
+        FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "supplierId"
+      ) pd ON pd."supplierId" = p."id"
+    `;
+
+    const countParams = [...params];
+    params.push(limit, offset);
+    const limitIdx = params.length - 1;
+    const offsetIdx = params.length;
+
+    const [parties, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT p.*,
+                COALESCE(sd."totalSalesPaisa", 0) AS "totalSalesPaisa",
+                COALESCE(sd."receivablePaisa", 0) AS "receivablePaisa",
+                COALESCE(sd."salesCount", 0)::int AS "salesCount",
+                COALESCE(pd."totalPurchasesPaisa", 0) AS "totalPurchasesPaisa",
+                COALESCE(pd."payablePaisa", 0) AS "payablePaisa",
+                COALESCE(pd."purchasesCount", 0)::int AS "purchasesCount"
+         ${fromJoin}
+         WHERE ${conds.join(" AND ")}
+         ORDER BY p."createdAt" DESC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        params
       ),
-      query<{ supplierId: string; totalPurchasesPaisa: number; payablePaisa: number; purchasesCount: number }>(
-        `SELECT "supplierId", COALESCE(SUM("totalPaisa"),0) AS "totalPurchasesPaisa", COALESCE(SUM("duePaisa"),0) AS "payablePaisa", COUNT(*)::int AS "purchasesCount"
-         FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "supplierId"`,
-        [orgId]
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total ${fromJoin} WHERE ${conds.join(" AND ")}`, countParams),
+      queryOne<{
+        totalCount: number;
+        activeCount: number;
+        dueCount: number;
+        totalSalesPaisa: number;
+        totalReceivablePaisa: number;
+        totalPurchasesPaisa: number;
+        totalPayablePaisa: number;
+      }>(
+        `SELECT COUNT(*)::int AS "totalCount",
+                COUNT(*) FILTER (WHERE p."isActive" = true)::int AS "activeCount",
+                COUNT(*) FILTER (WHERE COALESCE(sd."receivablePaisa", 0) > 0)::int AS "dueCount",
+                COALESCE(SUM(COALESCE(sd."totalSalesPaisa", 0)), 0) AS "totalSalesPaisa",
+                COALESCE(SUM(COALESCE(sd."receivablePaisa", 0)), 0) AS "totalReceivablePaisa",
+                COALESCE(SUM(COALESCE(pd."totalPurchasesPaisa", 0)), 0) AS "totalPurchasesPaisa",
+                COALESCE(SUM(COALESCE(pd."payablePaisa", 0)), 0) AS "totalPayablePaisa"
+         ${fromJoin}
+         WHERE ${baseConds.join(" AND ")}`,
+        baseParams
       ),
     ]);
 
-    const saleMap = new Map(saleDues.map((s) => [s.customerId, s]));
-    const purMap = new Map(purchaseDues.map((p) => [p.supplierId, p]));
-
+    const total = Number(countRow?.total ?? parties.length);
     return res.json({
-      parties: parties.map((p) => {
-        const s = saleMap.get(p.id);
-        const pr = purMap.get(p.id);
-        return serialize({
+      parties: parties.map((p) =>
+        serialize({
           ...p,
-          totalSalesPaisa: Number(s?.totalSalesPaisa ?? 0),
-          receivablePaisa: Number(s?.receivablePaisa ?? 0),
-          salesCount: Number(s?.salesCount ?? 0),
-          totalPurchasesPaisa: Number(pr?.totalPurchasesPaisa ?? 0),
-          payablePaisa: Number(pr?.payablePaisa ?? 0),
-          purchasesCount: Number(pr?.purchasesCount ?? 0),
-        });
-      }),
+          totalSalesPaisa: Number(p.totalSalesPaisa ?? 0),
+          receivablePaisa: Number(p.receivablePaisa ?? 0),
+          salesCount: Number(p.salesCount ?? 0),
+          totalPurchasesPaisa: Number(p.totalPurchasesPaisa ?? 0),
+          payablePaisa: Number(p.payablePaisa ?? 0),
+          purchasesCount: Number(p.purchasesCount ?? 0),
+        })
+      ),
+      pagination: buildPagination(total, page, limit),
+      summary: {
+        totalCount: Number(summaryRow?.totalCount ?? 0),
+        activeCount: Number(summaryRow?.activeCount ?? 0),
+        dueCount: Number(summaryRow?.dueCount ?? 0),
+        totalSalesPaisa: Number(summaryRow?.totalSalesPaisa ?? 0),
+        totalReceivablePaisa: Number(summaryRow?.totalReceivablePaisa ?? 0),
+        totalPurchasesPaisa: Number(summaryRow?.totalPurchasesPaisa ?? 0),
+        totalPayablePaisa: Number(summaryRow?.totalPayablePaisa ?? 0),
+      },
     });
   })
 );
@@ -144,15 +200,15 @@ partiesRouter.post(
     const slug = await nextUniquePartySlug(orgId, body.name, code);
     const party = await queryOne<any>(
       `INSERT INTO "Party"
-        ("id","organizationId","code","slug","name","type","phone","email","address","contactPerson","shopName","nid","area","district","customerType","openingPaisa","openingIsPayable","creditLimitPaisa","notes","createdById")
-       VALUES ($1,$2,$3,$4,$5,$6::"PartyType",$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+        ("id","organizationId","code","slug","name","type","phone","email","address","contactPerson","shopName","nid","area","district","customerType","openingPaisa","openingIsPayable","creditLimitPaisa","isActive","notes","createdById")
+       VALUES ($1,$2,$3,$4,$5,$6::"PartyType",$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
        RETURNING *`,
       [
         newId(), orgId, code, slug, body.name, body.type, body.phone || null, body.email || null, body.address || null,
         body.contactPerson || null, body.shopName || null, body.nid || null, body.area || null, body.district || null,
         body.customerType || null, Math.round((body.openingTaka ?? 0) * 100),
         body.openingIsPayable ?? body.type === "SUPPLIER",
-        Math.round((body.creditLimitTaka ?? 0) * 100), body.notes || null, req.authUser.id,
+        Math.round((body.creditLimitTaka ?? 0) * 100), body.isActive ?? true, body.notes || null, req.authUser.id,
       ]
     );
     await audit({ orgId, actorId: req.authUser.id, action: body.type === "SUPPLIER" ? "SUPPLIER_CREATE" : "CUSTOMER_CREATE", entityType: "PARTY", entityId: party.id });

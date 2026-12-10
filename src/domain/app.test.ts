@@ -37,6 +37,12 @@ describe("production (spec §29 example)", () => {
     const r = calcProduction({ wheatKg: 5000, outputsKg: [2500, 1500, 400, 500, 50] });
     expect(r.extractionPct > 78).toBe(true);
   });
+  it("computes flour-only extraction % when saleableKg (FINISHED_GOOD) is supplied", () => {
+    const r = calcProduction({ wheatKg: 10000, outputsKg: [4000, 3500, 2200], saleableKg: 7500 });
+    expect(r.totalOutput).toBe(9700);
+    expect(r.wastage).toBe(300);
+    expect(r.extractionPct).toBeCloseTo(75);
+  });
 });
 
 describe("inventory costing (WAC)", () => {

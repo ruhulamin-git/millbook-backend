@@ -9,8 +9,9 @@ import { audit } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, nonnegativePaisa, requireOrgProducts } from "../../lib/guards";
 import { writeMovement } from "../../lib/inventory";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requirePermission } from "../../middleware/auth";
+import { requireAuth, requireOwner, requirePermission } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 export const productionRouter = Router();
@@ -21,16 +22,47 @@ productionRouter.get(
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
     const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 100, 500);
     const conds = [`"organizationId" = $1`];
     const params: unknown[] = [req.authUser.orgId];
     if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`"batchDate" >= $${params.length}::date`); }
     if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`"batchDate" <= $${params.length}::date`); }
-    params.push(Math.min(Number(q.limit) || 100, 500));
+    if (q.shift && q.shift !== "ALL") { params.push(q.shift); conds.push(`LOWER(COALESCE("shift",'')) = LOWER($${params.length})`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`("batchNo" ILIKE ${s} OR COALESCE("shift",'') ILIKE ${s} OR COALESCE("notes",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
 
-    const batches = await query<any>(
-      `SELECT * FROM "ProductionBatch" WHERE ${conds.join(" AND ")} ORDER BY "batchDate" DESC, "createdAt" DESC LIMIT $${params.length}`,
-      params
+    const extSettings = await query<{ key: string; value: string }>(
+      `SELECT "key","value" FROM "AppSetting" WHERE "organizationId" = $1 AND "key" IN ('EXTRACTION_MIN', 'EXTRACTION_MAX')`,
+      [req.authUser.orgId]
     );
+    const minYield = parseFloat(extSettings.find((s) => s.key === "EXTRACTION_MIN")?.value ?? "68") || 68;
+    const maxYield = parseFloat(extSettings.find((s) => s.key === "EXTRACTION_MAX")?.value ?? "78") || 78;
+    const summaryParams = [...countParams, minYield, maxYield];
+    const minIdx = summaryParams.length - 1;
+    const maxIdx = summaryParams.length;
+
+    const [batches, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT * FROM "ProductionBatch" WHERE ${conds.join(" AND ")} ORDER BY "batchDate" DESC, "createdAt" DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "ProductionBatch" WHERE ${conds.join(" AND ")}`, countParams),
+      queryOne<{ totalWheatKg: number; totalOutputKg: number; totalWastageKg: number; avgExtractionPct: number; anomalyCount: number; batchCount: number }>(
+        `SELECT COALESCE(SUM("wheatKg"), 0) AS "totalWheatKg",
+                COALESCE(SUM("totalOutputKg"), 0) AS "totalOutputKg",
+                COALESCE(SUM("wastageKg"), 0) AS "totalWastageKg",
+                COALESCE(AVG("extractionPct"), 0) AS "avgExtractionPct",
+                COUNT(*) FILTER (WHERE "extractionPct" < $${minIdx} OR "extractionPct" > $${maxIdx})::int AS "anomalyCount",
+                COUNT(*)::int AS "batchCount"
+         FROM "ProductionBatch" WHERE ${conds.join(" AND ")}`,
+        summaryParams
+      ),
+    ]);
     const ids = batches.map((b) => b.id);
     const outputs = ids.length
       ? await query<any>(
@@ -53,6 +85,15 @@ productionRouter.get(
 
     return res.json({
       batches: batches.map((b) => serialize({ ...b, outputs: outMap.get(b.id) ?? [] })),
+      pagination: buildPagination(Number(countRow?.total ?? batches.length), page, limit),
+      summary: {
+        totalWheatKg: Number(summaryRow?.totalWheatKg ?? 0),
+        totalOutputKg: Number(summaryRow?.totalOutputKg ?? 0),
+        totalWastageKg: Number(summaryRow?.totalWastageKg ?? 0),
+        avgExtractionPct: Number(summaryRow?.avgExtractionPct ?? 0),
+        anomalyCount: Number(summaryRow?.anomalyCount ?? 0),
+        batchCount: Number(summaryRow?.batchCount ?? 0),
+      },
     });
   })
 );
@@ -61,9 +102,10 @@ productionRouter.get(
   "/:id",
   requireAuth,
   asyncHandler(async (req, res) => {
+    const key = decodeURIComponent(String(req.params.id));
     const batch = await queryOne<any>(
-      `SELECT * FROM "ProductionBatch" WHERE "id" = $1 AND "organizationId" = $2`,
-      [String(req.params.id), req.authUser.orgId]
+      `SELECT * FROM "ProductionBatch" WHERE ("id" = $1 OR LOWER("batchNo") = LOWER($1)) AND "organizationId" = $2`,
+      [key, req.authUser.orgId]
     );
     if (!batch) throw notFound("Production batch not found");
     const outputs = await query<any>(
@@ -100,7 +142,25 @@ productionRouter.post(
 
     const batch = await withTransaction(async (tx) => {
       await requireOrgProducts(tx, orgId, [data.wheatProductId, ...data.outputs.map((o) => o.productId)]);
-      const { totalOutput, wastage, extractionPct } = calcProduction({ wheatKg: data.wheatKg, outputsKg: data.outputs.map((o) => o.qtyKg) });
+
+      const outIds = data.outputs.map((o) => o.productId);
+      const prods = await query<{ id: string; defaultRatePaisa: number; type: string }>(
+        `SELECT "id","defaultRatePaisa","type" FROM "Product" WHERE "id" = ANY($1::text[])`,
+        [outIds],
+        tx
+      );
+      const rateById = new Map(prods.map((p) => [p.id, Number(p.defaultRatePaisa)]));
+      const typeById = new Map(prods.map((p) => [p.id, p.type]));
+      const hasFinishedGood = data.outputs.some((o) => typeById.get(o.productId) === "FINISHED_GOOD");
+      const finishedGoodKg = data.outputs
+        .filter((o) => typeById.get(o.productId) === "FINISHED_GOOD")
+        .reduce((sum, o) => sum + o.qtyKg, 0);
+
+      const { totalOutput, wastage, extractionPct } = calcProduction({
+        wheatKg: data.wheatKg,
+        outputsKg: data.outputs.map((o) => o.qtyKg),
+        saleableKg: hasFinishedGood ? finishedGoodKg : undefined,
+      });
       if (totalOutput > data.wheatKg) throw new Error("Output cannot exceed wheat input");
 
       const wBal = await queryOne<{ qtyBaseKg: number; valuePaisa: number }>(
@@ -116,13 +176,6 @@ productionRouter.post(
       const direct = Math.round((data.directCost ?? 0) * 100);
       const totalCost = wheatCost + direct;
 
-      const outIds = data.outputs.map((o) => o.productId);
-      const prods = await query<{ id: string; defaultRatePaisa: number }>(
-        `SELECT "id","defaultRatePaisa" FROM "Product" WHERE "id" = ANY($1::text[])`,
-        [outIds],
-        tx
-      );
-      const rateById = new Map(prods.map((p) => [p.id, Number(p.defaultRatePaisa)]));
       const weights = data.outputs.map((o) => o.qtyKg * (rateById.get(o.productId) || 1));
       const wSum = weights.reduce((a, b) => a + b, 0) || 1;
 
@@ -200,5 +253,85 @@ productionRouter.post(
       realtime.emitAlertCreated({ orgId, alertId: a.id, type: a.type, severity: a.severity, title: a.title, message: a.message });
     }
     return res.status(201).json({ ok: true, batch: serialize(batch) });
+  })
+);
+
+productionRouter.delete(
+  "/:id",
+  requireOwner,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const userId = req.authUser.id;
+
+    const { batch, affectedProductIds } = await withTransaction(async (tx) => {
+      const existing = await queryOne<any>(
+        `SELECT * FROM "ProductionBatch" WHERE ("id" = $1 OR LOWER("batchNo") = LOWER($1)) AND "organizationId" = $2`,
+        [id, orgId],
+        tx
+      );
+      if (!existing) throw notFound("Production batch not found");
+      await assertDateUnlocked(orgId, String(existing.batchDate).slice(0, 10));
+
+      const outputs = await query<any>(`SELECT * FROM "ProductionOutput" WHERE "batchId" = $1`, [existing.id], tx);
+      const pids: string[] = [];
+
+      // Verify output stock is still available before reversing
+      for (const out of outputs) {
+        const bal = await queryOne<{ qtyBaseKg: number }>(
+          `SELECT "qtyBaseKg" FROM "InventoryBalance" WHERE "organizationId" = $1 AND "productId" = $2`,
+          [orgId, out.productId],
+          tx
+        );
+        const avail = bal ? Number(bal.qtyBaseKg) : 0;
+        if (Number(out.qtyKg) > avail + 1e-9) {
+          throw new Error("Cannot delete batch: produced output stock has already been sold or consumed");
+        }
+        await writeMovement(tx, {
+          orgId,
+          productId: out.productId,
+          qtyBaseKg: -Number(out.qtyKg),
+          unitCostPaisa: Number(out.unitCostPaisa ?? 0),
+          type: "REVERSAL",
+          referenceType: "PRODUCTION_DELETE",
+          referenceId: existing.id,
+          createdById: userId,
+        });
+        pids.push(out.productId);
+      }
+
+      // Restore consumed raw wheat using exact consumption movement record
+      const consumed = await query<any>(
+        `SELECT "productId", "qtyBaseKg", "unitCostPaisa"
+         FROM "InventoryMovement"
+         WHERE "organizationId" = $1 AND "referenceType" = 'PRODUCTION' AND "referenceId" = $2 AND "type" = 'PRODUCTION_CONSUMPTION'`,
+        [orgId, existing.id],
+        tx
+      );
+      for (const c of consumed) {
+        const restoreKg = Math.abs(Number(c.qtyBaseKg));
+        if (restoreKg > 0) {
+          await writeMovement(tx, {
+            orgId,
+            productId: c.productId,
+            qtyBaseKg: restoreKg,
+            unitCostPaisa: Number(c.unitCostPaisa ?? 0),
+            type: "REVERSAL",
+            referenceType: "PRODUCTION_DELETE",
+            referenceId: existing.id,
+            createdById: userId,
+          });
+          pids.push(c.productId);
+        }
+      }
+
+      await query(`DELETE FROM "ProductionBatch" WHERE "id" = $1 AND "organizationId" = $2`, [existing.id, orgId], tx);
+      return { batch: existing, affectedProductIds: [...new Set(pids)] };
+    });
+
+    await audit({ orgId, actorId: userId, action: "PRODUCTION_DELETE", entityType: "PRODUCTION", entityId: batch.id, oldJson: serialize(batch) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "PRODUCTION", entityId: batch.id, action: "deleted" });
+    if (affectedProductIds.length) realtime.emitStockUpdated({ orgId, productIds: affectedProductIds, reason: "PRODUCTION_DELETE" });
+    return res.json({ ok: true, id: batch.id });
   })
 );

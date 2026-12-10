@@ -8,9 +8,11 @@ import { toBaseKg } from "../../domain/units";
 import { audit, notifyOwner } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, requireOrgProducts } from "../../lib/guards";
+import { getDateFilter } from "../../domain/date-filter";
 import { writeMovement } from "../../lib/inventory";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requirePermission } from "../../middleware/auth";
+import { requireAuth, requireOwner, requirePermission } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 async function getNegativePolicy(orgId: string): Promise<"BLOCK" | "WARN" | "ALLOW"> {
@@ -25,18 +27,48 @@ inventoryRouter.get(
   "/stock",
   requireAuth,
   asyncHandler(async (req, res) => {
+    const q = req.query as Record<string, string | undefined>;
     const orgId = req.authUser.orgId;
-    const rows = await query<any>(
-      `SELECT p.*, u."code" AS "unitCode",
-              COALESCE(ib."qtyBaseKg", 0) AS "qtyBaseKg",
-              COALESCE(ib."valuePaisa", 0) AS "valuePaisa"
-       FROM "Product" p
-       JOIN "Unit" u ON u."id" = p."baseUnitId"
-       LEFT JOIN "InventoryBalance" ib ON ib."organizationId" = p."organizationId" AND ib."productId" = p."id"
-       WHERE p."organizationId" = $1 AND p."tracked" = true
-       ORDER BY p."code" ASC`,
-      [orgId]
-    );
+    const { page, limit, offset } = parsePagination(q, 500, 500);
+    const conds = [`p."organizationId" = $1`, `p."tracked" = true`];
+    const params: unknown[] = [orgId];
+    if (q.type && q.type !== "ALL") {
+      params.push(q.type);
+      conds.push(`p."type" = $${params.length}::"ProductType"`);
+    }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(p."nameEn" ILIKE ${s} OR COALESCE(p."nameBn",'') ILIKE ${s} OR p."code" ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT p.*, u."code" AS "unitCode",
+                COALESCE(ib."qtyBaseKg", 0) AS "qtyBaseKg",
+                COALESCE(ib."valuePaisa", 0) AS "valuePaisa"
+         FROM "Product" p
+         JOIN "Unit" u ON u."id" = p."baseUnitId"
+         LEFT JOIN "InventoryBalance" ib ON ib."organizationId" = p."organizationId" AND ib."productId" = p."id"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY p."code" ASC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "Product" p WHERE ${conds.join(" AND ")}`, countParams),
+      queryOne<{ totalKg: number; totalValuePaisa: number; lowCount: number; trackedCount: number }>(
+        `SELECT COALESCE(SUM(COALESCE(ib."qtyBaseKg", 0)), 0) AS "totalKg",
+                COALESCE(SUM(COALESCE(ib."valuePaisa", 0)), 0) AS "totalValuePaisa",
+                COUNT(*) FILTER (WHERE p."reorderKg" IS NOT NULL AND p."reorderKg" > 0 AND COALESCE(ib."qtyBaseKg", 0) <= p."reorderKg")::int AS "lowCount",
+                COUNT(*)::int AS "trackedCount"
+         FROM "Product" p
+         LEFT JOIN "InventoryBalance" ib ON ib."organizationId" = p."organizationId" AND ib."productId" = p."id"
+         WHERE p."organizationId" = $1 AND p."tracked" = true`,
+        [orgId]
+      ),
+    ]);
     const stock = rows.map((p) => {
       const currentKg = Math.round(Number(p.qtyBaseKg ?? 0) * 1000) / 1000;
       const minKg = p.reorderKg ? Number(p.reorderKg) : 0;
@@ -60,7 +92,17 @@ inventoryRouter.get(
         product: { id: p.id, code: p.code, nameEn: p.nameEn, type: p.type, bagKg, reorderKg: p.reorderKg },
       };
     });
-    return res.json({ stock, balances: stock });
+    return res.json({
+      stock,
+      balances: stock,
+      pagination: buildPagination(Number(countRow?.total ?? stock.length), page, limit),
+      summary: {
+        totalKg: Number(summaryRow?.totalKg ?? 0),
+        totalValuePaisa: Number(summaryRow?.totalValuePaisa ?? 0),
+        lowCount: Number(summaryRow?.lowCount ?? 0),
+        trackedCount: Number(summaryRow?.trackedCount ?? 0),
+      },
+    });
   })
 );
 
@@ -84,20 +126,37 @@ inventoryRouter.get(
   "/stock/ledger",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const { productId, limit } = req.query as Record<string, string | undefined>;
+    const q = req.query as Record<string, string | undefined>;
+    const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 150, 500);
     const params: unknown[] = [req.authUser.orgId];
     const conds = [`m."organizationId" = $1`];
-    if (productId) { params.push(productId); conds.push(`m."productId" = $${params.length}`); }
-    params.push(Math.min(Number(limit) || 150, 500));
+    if (q.productId) { params.push(q.productId); conds.push(`m."productId" = $${params.length}`); }
+    if (q.type && q.type !== "ALL") { params.push(q.type); conds.push(`m."type" = $${params.length}::"MovementType"`); }
+    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`m."moveDate" >= $${params.length}::date`); }
+    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`m."moveDate" <= $${params.length}::date`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(p."nameEn" ILIKE ${s} OR p."code" ILIKE ${s} OR COALESCE(m."referenceId",'') ILIKE ${s} OR COALESCE(m."referenceType",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
 
-    const rows = await query<any>(
-      `SELECT m.*, p."code", p."nameEn", p."nameBn"
-       FROM "InventoryMovement" m JOIN "Product" p ON p."id" = m."productId"
-       WHERE ${conds.join(" AND ")}
-       ORDER BY m."moveDate" DESC, m."createdAt" DESC
-       LIMIT $${params.length}`,
-      params
-    );
+    const [rows, countRow] = await Promise.all([
+      query<any>(
+        `SELECT m.*, p."code", p."nameEn", p."nameBn"
+         FROM "InventoryMovement" m JOIN "Product" p ON p."id" = m."productId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY m."moveDate" DESC, m."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "InventoryMovement" m JOIN "Product" p ON p."id" = m."productId" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
     return res.json({
       movements: rows.map((m) =>
         serialize({
@@ -106,6 +165,7 @@ inventoryRouter.get(
           product: { id: m.productId, code: m.code, nameEn: m.nameEn, nameBn: m.nameBn },
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
     });
   })
 );
@@ -225,7 +285,26 @@ inventoryRouter.get(
   "/stocktakes",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const takes = await query<any>(`SELECT * FROM "StockTake" WHERE "organizationId" = $1 ORDER BY "takeDate" DESC, "createdAt" DESC LIMIT 100`, [req.authUser.orgId]);
+    const q = req.query as Record<string, string | undefined>;
+    const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 100, 500);
+    const conds = [`"organizationId" = $1`];
+    const params: unknown[] = [req.authUser.orgId];
+    if (q.status && q.status !== "ALL") { params.push(q.status); conds.push(`"status" = $${params.length}`); }
+    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`"takeDate" >= $${params.length}::date`); }
+    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`"takeDate" <= $${params.length}::date`); }
+    if (q.search?.trim()) { params.push(`%${q.search.trim()}%`); conds.push(`COALESCE("reason",'') ILIKE $${params.length}`); }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [takes, countRow, pendingRow] = await Promise.all([
+      query<any>(
+        `SELECT * FROM "StockTake" WHERE ${conds.join(" AND ")} ORDER BY "takeDate" DESC, "createdAt" DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "StockTake" WHERE ${conds.join(" AND ")}`, countParams),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "StockTake" WHERE "organizationId" = $1 AND "status" = 'PENDING'`, [req.authUser.orgId]),
+    ]);
     const ids = takes.map((t) => t.id);
     const items = ids.length
       ? await query<any>(
@@ -239,7 +318,40 @@ inventoryRouter.get(
       list.push({ ...it, product: { id: it.productId, nameEn: it.nameEn, code: it.code } });
       map.set(it.stockTakeId, list);
     }
-    return res.json({ stockTakes: takes.map((t) => serialize({ ...t, items: map.get(t.id) ?? [] })) });
+    return res.json({
+      stockTakes: takes.map((t) => serialize({ ...t, items: map.get(t.id) ?? [] })),
+      pagination: buildPagination(Number(countRow?.total ?? takes.length), page, limit),
+      summary: { pendingCount: Number(pendingRow?.cnt ?? 0) },
+    });
+  })
+);
+
+inventoryRouter.get(
+  "/stocktakes/:id",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const orgId = req.authUser.orgId;
+    const take = await queryOne<any>(
+      `SELECT * FROM "StockTake" WHERE "id" = $1 AND "organizationId" = $2`,
+      [String(req.params.id), orgId]
+    );
+    if (!take) throw notFound("Stock take not found");
+    const items = await query<any>(
+      `SELECT sti.*, p."nameEn", p."code"
+       FROM "StockTakeItem" sti JOIN "Product" p ON p."id" = sti."productId"
+       WHERE sti."stockTakeId" = $1
+       ORDER BY p."nameEn" ASC`,
+      [take.id]
+    );
+    return res.json({
+      stockTake: serialize({
+        ...take,
+        items: items.map((it) => ({
+          ...it,
+          product: { id: it.productId, nameEn: it.nameEn, code: it.code },
+        })),
+      }),
+    });
   })
 );
 
@@ -335,5 +447,23 @@ inventoryRouter.post(
     realtime.emitApprovalDecided({ orgId, kind: "STOCKTAKE", entityId: updated.id, status: "APPROVED", actorName: req.authUser.name });
     if (productIds.length) realtime.emitStockUpdated({ orgId, productIds, reason: "STOCKTAKE_APPROVE" });
     return res.json({ ok: true, stockTake: serialize(updated) });
+  })
+);
+
+inventoryRouter.delete(
+  "/stocktakes/:id",
+  requireOwner,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const existing = await queryOne<any>(`SELECT * FROM "StockTake" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    if (!existing) throw notFound("Stock take not found");
+    if (existing.status === "APPROVED") {
+      throw new Error("Cannot delete an approved stock take because inventory adjustments have already been posted");
+    }
+    await query(`DELETE FROM "StockTake" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    await audit({ orgId, actorId: req.authUser.id, action: "STOCKTAKE_DELETE", entityType: "STOCKTAKE", entityId: id, oldJson: serialize(existing) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "STOCKTAKE", entityId: id, action: "deleted" });
+    return res.json({ ok: true, id });
   })
 );

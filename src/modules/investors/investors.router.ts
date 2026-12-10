@@ -1,17 +1,45 @@
 import { Router } from "express";
 import { newId, query, queryOne, withTransaction } from "../../lib/db";
-import { investorCreateInput, payoutInput, readInput } from "../../domain/api-input";
+import { investorCreateInput, investorUpdateInput, payoutInput, readInput } from "../../domain/api-input";
 import { calcProfit, calcROI, investorHealth, sixMonthProjection } from "../../domain/finance";
 import { canManageInvestors, canViewInvestors } from "../../domain/permissions";
 import { investorAgreementSchema, investorCapitalSchema } from "../../domain/schemas";
 import { audit } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, nonnegativePaisa, positivePaisa, requireOrgAccount } from "../../lib/guards";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requirePermission } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 export const investorsRouter = Router();
+
+function slugifyInvestorName(name: string, id: string): string {
+  const cleaned = name
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  return cleaned || `investor-${id.slice(0, 8).toLowerCase()}`;
+}
+
+function buildInvestorSlugMap(investors: Array<{ id: string; name: string }>): Map<string, string> {
+  const used = new Set<string>();
+  const map = new Map<string, string>();
+  for (const inv of investors) {
+    const base = slugifyInvestorName(inv.name, inv.id);
+    let candidate = base;
+    let n = 2;
+    while (used.has(candidate)) {
+      candidate = `${base}-${n++}`;
+    }
+    used.add(candidate);
+    map.set(inv.id, candidate);
+  }
+  return map;
+}
 
 investorsRouter.get(
   "/",
@@ -22,24 +50,63 @@ investorsRouter.get(
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
     const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1).toISOString().slice(0, 10);
 
-    const [investors, capTxns, agreements, payouts, salesMonth, expensesMonth, trailingSales, trailingExpenses] = await Promise.all([
+    const [investors, capTxns, agreements, payouts, acctTxns, salesMonth, expensesMonth, trailingSales, trailingExpenses] = await Promise.all([
       query<any>(`SELECT * FROM "Investor" WHERE "organizationId" = $1 ORDER BY "createdAt" ASC`, [orgId]),
-      query<any>(`SELECT * FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1 ORDER BY "txnDate" DESC`, [orgId]),
+      query<any>(`SELECT * FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1 ORDER BY "txnDate" DESC, "createdAt" DESC`, [orgId]),
       query<any>(`SELECT * FROM "InvestorPayoutAgreement" WHERE "organizationId" = $1 ORDER BY "effectiveFrom" DESC`, [orgId]),
       query<any>(`SELECT * FROM "InvestorPayout" WHERE "organizationId" = $1 ORDER BY "periodYear" DESC, "periodMonth" DESC`, [orgId]),
+      query<any>(
+        `SELECT t."id", t."txnDate", t."amountPaisa", t."referenceType", t."referenceId", t."description", a."name" AS "accountName"
+         FROM "AccountTransaction" t
+         JOIN "FinancialAccount" a ON a."id" = t."accountId"
+         WHERE t."organizationId" = $1 AND t."referenceType" IN ('INVESTOR_PAYOUT', 'INVESTOR_CAPITAL')
+         ORDER BY t."txnDate" DESC, t."createdAt" DESC`,
+        [orgId]
+      ),
       queryOne<{ totalPaisa: number; cogsPaisa: number }>(`SELECT COALESCE(SUM("totalPaisa"),0) AS "totalPaisa", COALESCE(SUM("cogsPaisa"),0) AS "cogsPaisa" FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "invoiceDate" >= $2::date`, [orgId, monthStart]),
-      queryOne<{ amountPaisa: number }>(`SELECT COALESCE(SUM("amountPaisa"),0) AS "amountPaisa" FROM "Expense" WHERE "organizationId" = $1 AND "expenseDate" >= $2::date`, [orgId, monthStart]),
+      queryOne<{ amountPaisa: number }>(
+        `SELECT COALESCE(SUM(e."amountPaisa"),0) AS "amountPaisa"
+         FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
+         WHERE e."organizationId" = $1 AND c."direction" = 'EXPENSE' AND e."expenseDate" >= $2::date`,
+        [orgId, monthStart]
+      ),
       queryOne<{ totalPaisa: number; cogsPaisa: number }>(`SELECT COALESCE(SUM("totalPaisa"),0) AS "totalPaisa", COALESCE(SUM("cogsPaisa"),0) AS "cogsPaisa" FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "invoiceDate" >= $2::date`, [orgId, sixMonthsAgo]),
-      queryOne<{ amountPaisa: number }>(`SELECT COALESCE(SUM("amountPaisa"),0) AS "amountPaisa" FROM "Expense" WHERE "organizationId" = $1 AND "expenseDate" >= $2::date`, [orgId, sixMonthsAgo]),
+      queryOne<{ amountPaisa: number }>(
+        `SELECT COALESCE(SUM(e."amountPaisa"),0) AS "amountPaisa"
+         FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
+         WHERE e."organizationId" = $1 AND c."direction" = 'EXPENSE' AND e."expenseDate" >= $2::date`,
+        [orgId, sixMonthsAgo]
+      ),
     ]);
 
+    const capAccountById = new Map<string, string>();
+    const payoutInstById = new Map<string, Array<{ id: string; txnDate: string; amountPaisa: number; accountName: string }>>();
+    for (const t of acctTxns) {
+      if (t.referenceType === "INVESTOR_CAPITAL" && t.referenceId) {
+        capAccountById.set(t.referenceId, t.accountName);
+      } else if (t.referenceType === "INVESTOR_PAYOUT" && t.referenceId) {
+        const list = payoutInstById.get(t.referenceId) ?? [];
+        list.push({ id: t.id, txnDate: t.txnDate, amountPaisa: Number(t.amountPaisa), accountName: t.accountName });
+        payoutInstById.set(t.referenceId, list);
+      }
+    }
+
     const capByInv = new Map<string, any[]>();
-    for (const c of capTxns) { const l = capByInv.get(c.investorId) ?? []; l.push(c); capByInv.set(c.investorId, l); }
+    for (const c of capTxns) {
+      const l = capByInv.get(c.investorId) ?? [];
+      l.push({ ...c, accountName: capAccountById.get(c.id) ?? null });
+      capByInv.set(c.investorId, l);
+    }
     const agrByInv = new Map<string, any[]>();
     for (const a of agreements) { const l = agrByInv.get(a.investorId) ?? []; l.push(a); agrByInv.set(a.investorId, l); }
     const payByInv = new Map<string, any[]>();
-    for (const p of payouts) { const l = payByInv.get(p.investorId) ?? []; l.push(p); payByInv.set(p.investorId, l); }
+    for (const p of payouts) {
+      const l = payByInv.get(p.investorId) ?? [];
+      l.push({ ...p, installments: payoutInstById.get(p.id) ?? [] });
+      payByInv.set(p.investorId, l);
+    }
 
+    const slugMap = buildInvestorSlugMap(investors);
     let totalCapitalPaisa = 0;
     let totalMonthlyObligationPaisa = 0;
     const enriched = investors.map((inv) => {
@@ -52,9 +119,12 @@ investorsRouter.get(
       const totalPaidPaisa = pays.reduce((sum, p) => sum + Number(p.paidPaisa), 0);
       const totalDuePaisa = pays.reduce((sum, p) => sum + Math.max(0, Number(p.duePaisa) - Number(p.paidPaisa)), 0);
       totalCapitalPaisa += capitalPaisa;
-      totalMonthlyObligationPaisa += monthlyPayoutPaisa;
+      if ((inv.status ?? "ACTIVE") === "ACTIVE") {
+        totalMonthlyObligationPaisa += monthlyPayoutPaisa;
+      }
       return {
         ...serialize(inv),
+        slug: slugMap.get(inv.id) ?? inv.id,
         capitalTxns: serialize(caps),
         agreements: serialize(agrs),
         payouts: serialize(pays),
@@ -75,11 +145,37 @@ investorsRouter.get(
     const avgRev = Number(trailingSales?.totalPaisa ?? 0) / 6;
     const avgCogs = Number(trailingSales?.cogsPaisa ?? 0) / 6;
 
+    const q = req.query as Record<string, string | undefined>;
+    const { page, limit, offset, hasPage } = parsePagination(q, 200, 500);
+    const search = (q.search ?? "").trim().toLowerCase();
+    const typeFilter = q.type && q.type !== "ALL" ? q.type : null;
+    const statusFilter = q.status && q.status !== "ALL" ? q.status : null;
+
+    const allWithEquity = enriched.map((inv) => ({
+      ...inv,
+      equityPct: totalCapitalPaisa > 0 ? Math.round((inv.capitalPaisa / totalCapitalPaisa) * 10000) / 100 : 0,
+    }));
+    const filtered = allWithEquity.filter((inv) => {
+      if (typeFilter && inv.type !== typeFilter) return false;
+      if (statusFilter && (inv.status ?? "ACTIVE") !== statusFilter) return false;
+      if (!search) return true;
+      return (
+        inv.name.toLowerCase().includes(search) ||
+        (inv.phone ?? "").toLowerCase().includes(search) ||
+        (inv.address ?? "").toLowerCase().includes(search)
+      );
+    });
+    const paged = hasPage ? filtered.slice(offset, offset + limit) : filtered.slice(0, limit);
+    const totalPaidPaisaAll = allWithEquity.reduce((s, i) => s + Number(i.totalPaidPaisa || 0), 0);
+
     return res.json({
-      investors: enriched.map((inv) => ({ ...inv, equityPct: totalCapitalPaisa > 0 ? Math.round((inv.capitalPaisa / totalCapitalPaisa) * 10000) / 100 : 0 })),
+      investors: paged,
+      pagination: buildPagination(filtered.length, page, limit),
       summary: {
+        totalCount: allWithEquity.length,
         totalCapitalPaisa,
         totalMonthlyObligationPaisa,
+        totalPaidPaisa: totalPaidPaisaAll,
         profit: { ...profit, coverage: Number.isFinite(profit.coverage) ? profit.coverage : null },
         health: investorHealth(profit.coverage),
         projection: sixMonthProjection({
@@ -88,6 +184,97 @@ investorsRouter.get(
           avgExpenses: Number(trailingExpenses?.amountPaisa ?? 0) / 6,
           monthlyPayout: totalMonthlyObligationPaisa,
         }),
+      },
+    });
+  })
+);
+
+investorsRouter.get(
+  "/:id",
+  requirePermission(canViewInvestors, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const orgId = req.authUser.orgId;
+    const key = decodeURIComponent(String(req.params.id)).trim().toLowerCase();
+    const now = new Date();
+
+    const [allInvestors, allCaps] = await Promise.all([
+      query<any>(`SELECT * FROM "Investor" WHERE "organizationId" = $1 ORDER BY "createdAt" ASC`, [orgId]),
+      query<{ investorId: string; type: string; amountPaisa: number }>(
+        `SELECT "investorId", "type", "amountPaisa" FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1`,
+        [orgId]
+      ),
+    ]);
+
+    const slugMap = buildInvestorSlugMap(allInvestors);
+    const inv = allInvestors.find(
+      (row) => row.id.toLowerCase() === key || (slugMap.get(row.id) ?? "").toLowerCase() === key
+    );
+    if (!inv) throw notFound("Investor not found");
+
+    const totalOrgCapitalPaisa = allCaps.reduce(
+      (sum, t) => sum + (t.type === "CAPITAL_WITHDRAWAL" ? -Number(t.amountPaisa) : Number(t.amountPaisa)),
+      0
+    );
+
+    const [caps, agrs, pays, acctTxns] = await Promise.all([
+      query<any>(
+        `SELECT * FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1 AND "investorId" = $2 ORDER BY "txnDate" DESC, "createdAt" DESC`,
+        [orgId, inv.id]
+      ),
+      query<any>(
+        `SELECT * FROM "InvestorPayoutAgreement" WHERE "organizationId" = $1 AND "investorId" = $2 ORDER BY "effectiveFrom" DESC`,
+        [orgId, inv.id]
+      ),
+      query<any>(
+        `SELECT * FROM "InvestorPayout" WHERE "organizationId" = $1 AND "investorId" = $2 ORDER BY "periodYear" DESC, "periodMonth" DESC`,
+        [orgId, inv.id]
+      ),
+      query<any>(
+        `SELECT t."id", t."txnDate", t."amountPaisa", t."referenceType", t."referenceId", a."name" AS "accountName"
+         FROM "AccountTransaction" t
+         JOIN "FinancialAccount" a ON a."id" = t."accountId"
+         WHERE t."organizationId" = $1 AND t."referenceType" IN ('INVESTOR_PAYOUT', 'INVESTOR_CAPITAL')
+         ORDER BY t."txnDate" DESC, t."createdAt" DESC`,
+        [orgId]
+      ),
+    ]);
+
+    const capAccountById = new Map<string, string>();
+    const payoutInstById = new Map<string, Array<{ id: string; txnDate: string; amountPaisa: number; accountName: string }>>();
+    for (const t of acctTxns) {
+      if (t.referenceType === "INVESTOR_CAPITAL" && t.referenceId) {
+        capAccountById.set(t.referenceId, t.accountName);
+      } else if (t.referenceType === "INVESTOR_PAYOUT" && t.referenceId) {
+        const list = payoutInstById.get(t.referenceId) ?? [];
+        list.push({ id: t.id, txnDate: t.txnDate, amountPaisa: Number(t.amountPaisa), accountName: t.accountName });
+        payoutInstById.set(t.referenceId, list);
+      }
+    }
+
+    const capitalPaisa = caps.reduce(
+      (sum, t) => sum + (t.type === "CAPITAL_WITHDRAWAL" ? -Number(t.amountPaisa) : Number(t.amountPaisa)),
+      0
+    );
+    const activeAgreement = agrs.find((a) => new Date(a.effectiveFrom) <= now && (!a.effectiveTo || new Date(a.effectiveTo) >= now));
+    const monthlyPayoutPaisa = activeAgreement ? Number(activeAgreement.monthlyPaisa) : 0;
+    const totalPaidPaisa = pays.reduce((sum, p) => sum + Number(p.paidPaisa), 0);
+    const totalDuePaisa = pays.reduce((sum, p) => sum + Math.max(0, Number(p.duePaisa) - Number(p.paidPaisa)), 0);
+
+    return res.json({
+      investor: {
+        ...serialize(inv),
+        slug: slugMap.get(inv.id) ?? inv.id,
+        capitalTxns: serialize(caps.map((c) => ({ ...c, accountName: capAccountById.get(c.id) ?? null }))),
+        agreements: serialize(agrs),
+        payouts: serialize(pays.map((p) => ({ ...p, installments: payoutInstById.get(p.id) ?? [] }))),
+        capitalPaisa,
+        activeCapitalPaisa: capitalPaisa,
+        monthlyPayoutPaisa,
+        currentMonthlyPaisa: monthlyPayoutPaisa,
+        totalPaidPaisa,
+        totalDuePaisa,
+        equityPct: totalOrgCapitalPaisa > 0 ? Math.round((capitalPaisa / totalOrgCapitalPaisa) * 10000) / 100 : 0,
+        roiPct: calcROI(totalPaidPaisa, capitalPaisa),
       },
     });
   })
@@ -108,8 +295,8 @@ investorsRouter.post(
       const invId = newId();
       const created = await queryOne<any>(
         `INSERT INTO "Investor" ("id","organizationId","name","phone","address","notes","type","status")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'ACTIVE') RETURNING *`,
-        [invId, orgId, data.name.trim(), data.phone?.trim() || null, data.address?.trim() || null, data.notes?.trim() || null, data.type ?? "INVESTOR"],
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+        [invId, orgId, data.name.trim(), data.phone?.trim() || null, data.address?.trim() || null, data.notes?.trim() || null, data.type ?? "INVESTOR", data.status ?? "ACTIVE"],
         tx
       );
       if (initPaisa > 0) {
@@ -136,6 +323,50 @@ investorsRouter.post(
   })
 );
 
+investorsRouter.patch(
+  "/:id",
+  requirePermission(canManageInvestors, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const data = readInput(investorUpdateInput, req.body);
+    const orgId = req.authUser.orgId;
+    const id = String(req.params.id);
+    const existing = await queryOne<any>(
+      `SELECT * FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2`,
+      [id, orgId]
+    );
+    if (!existing) throw notFound("Investor not found");
+
+    const updated = await queryOne<any>(
+      `UPDATE "Investor"
+       SET "name" = COALESCE($1, "name"),
+           "phone" = CASE WHEN $2::boolean THEN $3 ELSE "phone" END,
+           "address" = CASE WHEN $4::boolean THEN $5 ELSE "address" END,
+           "notes" = CASE WHEN $6::boolean THEN $7 ELSE "notes" END,
+           "type" = COALESCE($8, "type"),
+           "status" = COALESCE($9, "status")
+       WHERE "id" = $10 AND "organizationId" = $11
+       RETURNING *`,
+      [
+        data.name?.trim() ?? null,
+        data.phone !== undefined,
+        data.phone ?? null,
+        data.address !== undefined,
+        data.address?.trim() || null,
+        data.notes !== undefined,
+        data.notes?.trim() || null,
+        data.type ?? null,
+        data.status ?? null,
+        id,
+        orgId,
+      ]
+    );
+
+    await audit({ orgId, actorId: req.authUser.id, action: "INVESTOR_UPDATE", entityType: "INVESTOR", entityId: id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "INVESTOR", entityId: id, action: "updated" });
+    return res.json({ ok: true, investor: serialize(updated) });
+  })
+);
+
 investorsRouter.delete(
   "/:id",
   requirePermission(canManageInvestors, "Owner only"),
@@ -144,9 +375,15 @@ investorsRouter.delete(
     const inv = await withTransaction(async (tx) => {
       const found = await queryOne<{ id: string; name: string }>(`SELECT "id","name" FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId], tx);
       if (!found) throw notFound("Investor not found");
-      const payouts = await query<{ id: string }>(`SELECT "id" FROM "InvestorPayout" WHERE "organizationId" = $1 AND "investorId" = $2`, [orgId, found.id], tx);
+      const [payouts, capTxns] = await Promise.all([
+        query<{ id: string }>(`SELECT "id" FROM "InvestorPayout" WHERE "organizationId" = $1 AND "investorId" = $2`, [orgId, found.id], tx),
+        query<{ id: string }>(`SELECT "id" FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1 AND "investorId" = $2`, [orgId, found.id], tx),
+      ]);
       if (payouts.length > 0) {
         await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_PAYOUT' AND "referenceId" = ANY($2::text[])`, [orgId, payouts.map((p) => p.id)], tx);
+      }
+      if (capTxns.length > 0) {
+        await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_CAPITAL' AND "referenceId" = ANY($2::text[])`, [orgId, capTxns.map((c) => c.id)], tx);
       }
       await query(`DELETE FROM "Investor" WHERE "id" = $1`, [found.id], tx);
       return found;
@@ -244,8 +481,22 @@ investorsRouter.post(
         [orgId, data.investorId, data.year, data.month],
         tx
       );
-      const newPaid = (existing ? Number(existing.paidPaisa) : 0) + amt;
-      const status = newPaid >= due && due > 0 ? "PAID" : newPaid > 0 ? "PARTIAL" : "DUE";
+      const periodLabel = `${data.year}-${String(data.month).padStart(2, "0")}`;
+      const existingPaid = existing ? Number(existing.paidPaisa) : 0;
+      const effectiveDue = existing && Number(existing.duePaisa) > 0 ? Number(existing.duePaisa) : due;
+      if (effectiveDue > 0) {
+        const remaining = Math.max(0, effectiveDue - existingPaid);
+        if (remaining <= 0) {
+          throw new Error(`Monthly payout for ${periodLabel} is already fully paid (৳${(effectiveDue / 100).toLocaleString()}).`);
+        }
+        if (amt > remaining) {
+          throw new Error(
+            `Amount exceeds remaining due for ${periodLabel}. Remaining unpaid due is ৳${(remaining / 100).toLocaleString()}.`
+          );
+        }
+      }
+      const newPaid = existingPaid + amt;
+      const status = effectiveDue > 0 ? (newPaid >= effectiveDue ? "PAID" : "PARTIAL") : newPaid > 0 ? "PAID" : "DUE";
       const payout = existing
         ? await queryOne<any>(
             `UPDATE "InvestorPayout" SET "paidPaisa" = $1, "payDate" = $2::date, "method" = $3, "accountId" = $4, "reference" = $5, "notes" = $6, "status" = $7::"PayoutStatus" WHERE "id" = $8 RETURNING *`,
@@ -272,5 +523,66 @@ investorsRouter.post(
     await audit({ orgId, actorId: req.authUser.id, action: "PAYOUT_RECORD", entityType: "PAYOUT", entityId: row.id });
     realtime.emitDashboardUpdated({ orgId, entityType: "PAYOUT", entityId: row.id, action: "created" });
     return res.status(201).json({ ok: true, payout: serialize(row) });
+  })
+);
+
+investorsRouter.delete(
+  "/payouts/:payoutId",
+  requirePermission(canManageInvestors, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const payoutId = String(req.params.payoutId);
+    const orgId = req.authUser.orgId;
+
+    const deleted = await withTransaction(async (tx) => {
+      const existing = await queryOne<any>(
+        `SELECT * FROM "InvestorPayout" WHERE "id" = $1 AND "organizationId" = $2`,
+        [payoutId, orgId],
+        tx
+      );
+      if (!existing) throw notFound("Investor payout not found");
+      if (existing.payDate) await assertDateUnlocked(orgId, String(existing.payDate).slice(0, 10));
+      await query(
+        `DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_PAYOUT' AND "referenceId" = $2`,
+        [orgId, existing.id],
+        tx
+      );
+      await query(`DELETE FROM "InvestorPayout" WHERE "id" = $1 AND "organizationId" = $2`, [existing.id, orgId], tx);
+      return existing;
+    });
+
+    await audit({ orgId, actorId: req.authUser.id, action: "PAYOUT_DELETE", entityType: "PAYOUT", entityId: deleted.id, oldJson: serialize(deleted) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "PAYOUT", entityId: deleted.id, action: "deleted" });
+    return res.json({ ok: true, id: deleted.id });
+  })
+);
+
+investorsRouter.delete(
+  "/:id/capital/:txnId",
+  requirePermission(canManageInvestors, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const investorId = String(req.params.id);
+    const txnId = String(req.params.txnId);
+    const orgId = req.authUser.orgId;
+
+    const deleted = await withTransaction(async (tx) => {
+      const existing = await queryOne<any>(
+        `SELECT * FROM "InvestorCapitalTransaction" WHERE "id" = $1 AND "investorId" = $2 AND "organizationId" = $3`,
+        [txnId, investorId, orgId],
+        tx
+      );
+      if (!existing) throw notFound("Capital transaction not found");
+      await assertDateUnlocked(orgId, String(existing.txnDate).slice(0, 10));
+      await query(
+        `DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_CAPITAL' AND "referenceId" = $2`,
+        [orgId, existing.id],
+        tx
+      );
+      await query(`DELETE FROM "InvestorCapitalTransaction" WHERE "id" = $1 AND "organizationId" = $2`, [existing.id, orgId], tx);
+      return existing;
+    });
+
+    await audit({ orgId, actorId: req.authUser.id, action: "INVESTOR_CAPITAL_DELETE", entityType: "INVESTOR", entityId: investorId, oldJson: serialize(deleted) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "INVESTOR", entityId: investorId, action: "updated" });
+    return res.json({ ok: true, id: deleted.id });
   })
 );

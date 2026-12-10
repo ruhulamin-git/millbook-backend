@@ -1,5 +1,24 @@
 import { z } from "zod";
 
+const PHONE_11_REGEX = /^\d{11}$/;
+const PHONE_11_MSG = "Phone number must be exactly 11 digits (e.g. 01712345678)";
+
+export const optionalPhoneSchema = z.preprocess(
+  (v) => (typeof v === "string" ? v.trim() : v),
+  z
+    .union([z.literal(""), z.string().regex(PHONE_11_REGEX, PHONE_11_MSG)])
+    .optional()
+    .transform((v) => (v === "" ? undefined : v))
+);
+
+export const nullablePhoneSchema = z.preprocess(
+  (v) => (typeof v === "string" ? v.trim() : v),
+  z
+    .union([z.literal(""), z.null(), z.string().regex(PHONE_11_REGEX, PHONE_11_MSG)])
+    .optional()
+    .transform((v) => (v === "" ? null : v))
+);
+
 export const loginSchema = z.object({
   email: z.string().trim().email("Enter a valid email address"),
   password: z.string().min(1, "Password is required"),
@@ -8,7 +27,7 @@ export const loginSchema = z.object({
 export const createUserSchema = z.object({
   email: z.string().trim().email("Enter a valid email address"),
   name: z.string().trim().min(2).max(100),
-  phone: z.string().trim().max(40).optional(),
+  phone: optionalPhoneSchema,
   password: z.string().min(8, "Password must be at least 8 characters").max(128),
   role: z.enum(["OWNER", "MANAGER"]).default("MANAGER"),
   customRoleId: z.string().min(1).nullable().optional(),
@@ -16,14 +35,14 @@ export const createUserSchema = z.object({
 
 export const updateUserSchema = z.object({
   name: z.string().trim().min(2).max(100).optional(),
-  phone: z.string().trim().max(40).nullable().optional(),
+  phone: nullablePhoneSchema,
   role: z.enum(["OWNER", "MANAGER"]).optional(),
   customRoleId: z.string().min(1).nullable().optional(),
 });
 
 export const updateProfileSchema = z.object({
   name: z.string().trim().min(2).max(100).optional(),
-  phone: z.string().trim().max(40).nullable().optional(),
+  phone: nullablePhoneSchema,
   currentPassword: z.string().min(1).optional(),
   newPassword: z.string().min(8, "New password must be at least 8 characters").max(128).optional(),
 });
@@ -38,7 +57,7 @@ export const resetPasswordSchema = z.object({ password: z.string().min(8).max(12
 export const updateOrgSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
   address: z.string().trim().max(300).nullable().optional(),
-  phone: z.string().trim().max(40).nullable().optional(),
+  phone: nullablePhoneSchema,
 });
 
 export const updateSettingSchema = z.object({
@@ -72,7 +91,7 @@ export const updateExpenseCategorySchema = createExpenseCategorySchema.partial()
 export const createPartySchema = z.object({
   name: z.string().trim().min(2).max(120),
   type: z.enum(["CUSTOMER", "SUPPLIER", "BOTH"]).default("CUSTOMER"),
-  phone: z.string().trim().max(40).optional(),
+  phone: optionalPhoneSchema,
   email: z.string().trim().email().or(z.literal("")).optional(),
   address: z.string().trim().max(300).optional(),
   contactPerson: z.string().trim().max(100).optional(),
@@ -84,10 +103,13 @@ export const createPartySchema = z.object({
   openingTaka: z.number().finite().min(0).default(0),
   openingIsPayable: z.boolean().optional(),
   creditLimitTaka: z.number().finite().min(0).default(0),
+  isActive: z.boolean().optional(),
   notes: z.string().trim().max(1000).optional(),
 });
 
-export const updatePartySchema = createPartySchema.partial().extend({ isActive: z.boolean().optional() });
+export const updatePartySchema = createPartySchema.partial().extend({
+  phone: nullablePhoneSchema,
+});
 
 export const createAccountSchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -97,10 +119,33 @@ export const createAccountSchema = z.object({
   openingTaka: z.number().finite().default(0),
 });
 
+export const updateAccountSchema = createAccountSchema.partial();
+
 export const createSalarySchema = z.object({
   name: z.string().trim().min(2).max(100),
   designation: z.string().trim().min(1).max(100),
   monthlySalaryTaka: z.number().finite().positive(),
+});
+
+export const updateSalarySchema = createSalarySchema.partial();
+
+export const updateExpenseSchema = z.object({
+  expenseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").optional(),
+  categoryId: z.string().min(1).optional(),
+  description: z.string().trim().min(1).max(2000).optional(),
+  amount: z.number().finite().positive().optional(),
+  method: z.string().max(100).optional(),
+  accountId: z.string().min(1).nullable().optional(),
+  vendor: z.string().max(200).nullable().optional(),
+  reference: z.string().max(200).nullable().optional(),
+  notes: z.string().max(2000).nullable().optional(),
+});
+
+export const updatePaymentSchema = z.object({
+  payDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").optional(),
+  method: z.string().max(100).optional(),
+  reference: z.string().max(200).nullable().optional(),
+  notes: z.string().max(2000).nullable().optional(),
 });
 
 export const correctionRequestSchema = z.object({

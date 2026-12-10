@@ -18,6 +18,7 @@ import {
 } from "../../domain/schemas";
 import { audit } from "../../lib/audit";
 import { AppError, asyncHandler, conflict, notFound } from "../../lib/errors";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
@@ -140,19 +141,54 @@ organizationRouter.get(
   "/users",
   requirePermissionKey(PERMISSION_KEYS.USER_MANAGE),
   asyncHandler(async (req, res) => {
+    const q = req.query as Record<string, string | undefined>;
     const orgId = req.authUser.orgId;
     await ensureDefaultRoles(orgId);
-    const rows = await query<any>(
-      `SELECT u."id", u."name", u."email", u."phone", u."isActive", u."createdAt",
-              m."role", m."customRoleId", m."boardView",
-              cr."name" AS "customRoleName", cr."permissions" AS "customRolePermissions"
-       FROM "Membership" m
-       JOIN "User" u ON u."id" = m."userId"
-       LEFT JOIN "CustomRole" cr ON cr."id" = m."customRoleId"
-       WHERE m."organizationId" = $1
-       ORDER BY m."createdAt" ASC`,
-      [orgId]
-    );
+    const { page, limit, offset } = parsePagination(q, 200, 500);
+
+    const conds = [`m."organizationId" = $1`];
+    const params: unknown[] = [orgId];
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(u."name" ILIKE ${s} OR u."email" ILIKE ${s} OR COALESCE(u."phone",'') ILIKE ${s})`);
+    }
+    if (q.roleId && q.roleId !== "ALL") {
+      params.push(q.roleId);
+      conds.push(`m."customRoleId" = $${params.length}`);
+    }
+    if (q.status === "ACTIVE") conds.push(`u."isActive" = true`);
+    else if (q.status === "INACTIVE") conds.push(`u."isActive" = false`);
+
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT u."id", u."name", u."email", u."phone", u."isActive", u."createdAt",
+                m."role", m."customRoleId", m."boardView",
+                cr."name" AS "customRoleName", cr."permissions" AS "customRolePermissions"
+         FROM "Membership" m
+         JOIN "User" u ON u."id" = m."userId"
+         LEFT JOIN "CustomRole" cr ON cr."id" = m."customRoleId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY m."createdAt" ASC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "Membership" m JOIN "User" u ON u."id" = m."userId" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+      queryOne<{ totalCount: number; activeCount: number; ownerCount: number }>(
+        `SELECT COUNT(*)::int AS "totalCount",
+                COUNT(*) FILTER (WHERE u."isActive" = true)::int AS "activeCount",
+                COUNT(*) FILTER (WHERE m."role" = 'OWNER')::int AS "ownerCount"
+         FROM "Membership" m JOIN "User" u ON u."id" = m."userId" WHERE m."organizationId" = $1`,
+        [orgId]
+      ),
+    ]);
+
     return res.json({
       users: rows.map((m) => ({
         id: m.id,
@@ -167,6 +203,12 @@ organizationRouter.get(
         boardView: m.boardView,
         createdAt: new Date(m.createdAt).toISOString(),
       })),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
+      summary: {
+        totalCount: Number(summaryRow?.totalCount ?? 0),
+        activeCount: Number(summaryRow?.activeCount ?? 0),
+        ownerCount: Number(summaryRow?.ownerCount ?? 0),
+      },
     });
   })
 );
@@ -358,16 +400,52 @@ organizationRouter.get(
   "/chart-of-accounts",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const categories = await query<any>(
-      `SELECT c.*, COUNT(e."id")::int AS "usageCount"
-       FROM "ExpenseCategory" c
-       LEFT JOIN "Expense" e ON e."categoryId" = c."id"
-       WHERE c."organizationId" = $1
-       GROUP BY c."id"
-       ORDER BY c."code" ASC NULLS LAST, c."name" ASC`,
-      [req.authUser.orgId]
-    );
-    return res.json({ categories: serialize(categories) });
+    const q = req.query as Record<string, string | undefined>;
+    const orgId = req.authUser.orgId;
+    const { page, limit, offset } = parsePagination(q, 500, 500);
+    const conds = [`c."organizationId" = $1`];
+    const params: unknown[] = [orgId];
+    if (q.pnlGroup && q.pnlGroup !== "ALL") {
+      params.push(q.pnlGroup);
+      conds.push(`c."pnlGroup" = $${params.length}::"PnlGroup"`);
+    }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(c."name" ILIKE ${s} OR COALESCE(c."nameBn",'') ILIKE ${s} OR COALESCE(c."code",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [categories, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT c.*, COUNT(e."id")::int AS "usageCount"
+         FROM "ExpenseCategory" c
+         LEFT JOIN "Expense" e ON e."categoryId" = c."id"
+         WHERE ${conds.join(" AND ")}
+         GROUP BY c."id"
+         ORDER BY c."code" ASC NULLS LAST, c."name" ASC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "ExpenseCategory" c WHERE ${conds.join(" AND ")}`, countParams),
+      queryOne<{ totalCount: number; directFactoryCount: number; incomeCount: number }>(
+        `SELECT COUNT(*)::int AS "totalCount",
+                COUNT(*) FILTER (WHERE "pnlGroup" IN ('DIRECT_PRODUCTION', 'FACTORY_OVERHEAD'))::int AS "directFactoryCount",
+                COUNT(*) FILTER (WHERE "direction" = 'INCOME')::int AS "incomeCount"
+         FROM "ExpenseCategory" WHERE "organizationId" = $1`,
+        [orgId]
+      ),
+    ]);
+    return res.json({
+      categories: serialize(categories),
+      pagination: buildPagination(Number(countRow?.total ?? categories.length), page, limit),
+      summary: {
+        totalCount: Number(summaryRow?.totalCount ?? 0),
+        directFactoryCount: Number(summaryRow?.directFactoryCount ?? 0),
+        incomeCount: Number(summaryRow?.incomeCount ?? 0),
+      },
+    });
   })
 );
 

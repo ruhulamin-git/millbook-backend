@@ -4,12 +4,13 @@ import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { expenseInput, paymentInput, readInput, transferInput } from "../../domain/api-input";
 import { getDateFilter } from "../../domain/date-filter";
 import { canCreateExpense, canCreatePayment, canManageAccounts, canManageSalaries, canReconcile, canViewOverheads, PERMISSION_KEYS } from "../../domain/permissions";
-import { createAccountSchema, createSalarySchema, reconciliationSchema } from "../../domain/schemas";
+import { createAccountSchema, createSalarySchema, reconciliationSchema, updateAccountSchema, updateExpenseSchema, updatePaymentSchema, updateSalarySchema } from "../../domain/schemas";
 import { audit } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, positivePaisa, requireOrgAccount, requireOrgParty } from "../../lib/guards";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
+import { requireAuth, requireOwner, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 import { generatePaymentReceiptPdf } from "../../lib/pdf";
 
@@ -21,23 +22,46 @@ financeRouter.get(
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
     const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 100, 500);
     const conds = [`p."organizationId" = $1`];
     const params: unknown[] = [req.authUser.orgId];
 
     if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`p."payDate" >= $${params.length}::date`); }
     if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`p."payDate" <= $${params.length}::date`); }
-    if (q.direction) { params.push(q.direction); conds.push(`p."direction" = $${params.length}`); }
+    if (q.direction && q.direction !== "ALL") { params.push(q.direction); conds.push(`p."direction" = $${params.length}`); }
     if (q.partyId) { params.push(q.partyId); conds.push(`p."partyId" = $${params.length}`); }
-    params.push(Math.min(Number(q.limit) || 100, 500));
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(pt."name" ILIKE ${s} OR pt."code" ILIKE ${s} OR COALESCE(p."reference",'') ILIKE ${s} OR COALESCE(p."method",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
 
-    const rows = await query<any>(
-      `SELECT p.*, pt."name" AS "partyName", pt."code" AS "partyCode", pt."slug" AS "partySlug", pt."type" AS "partyType"
-       FROM "Payment" p JOIN "Party" pt ON pt."id" = p."partyId"
-       WHERE ${conds.join(" AND ")}
-       ORDER BY p."payDate" DESC, p."createdAt" DESC
-       LIMIT $${params.length}`,
-      params
-    );
+    const [rows, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT p.*, pt."name" AS "partyName", pt."code" AS "partyCode", pt."slug" AS "partySlug", pt."type" AS "partyType"
+         FROM "Payment" p JOIN "Party" pt ON pt."id" = p."partyId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY p."payDate" DESC, p."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "Payment" p JOIN "Party" pt ON pt."id" = p."partyId" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+      queryOne<{ receiptsPaisa: number; payoutsPaisa: number; totalCount: number }>(
+        `SELECT COALESCE(SUM(CASE WHEN p."direction" = 'RECEIPT' THEN p."amountPaisa" ELSE 0 END), 0) AS "receiptsPaisa",
+                COALESCE(SUM(CASE WHEN p."direction" = 'PAYMENT' THEN p."amountPaisa" ELSE 0 END), 0) AS "payoutsPaisa",
+                COUNT(*)::int AS "totalCount"
+         FROM "Payment" p JOIN "Party" pt ON pt."id" = p."partyId"
+         WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
+    const receiptsPaisa = Number(summaryRow?.receiptsPaisa ?? 0);
+    const payoutsPaisa = Number(summaryRow?.payoutsPaisa ?? 0);
     return res.json({
       payments: rows.map((p) =>
         serialize({
@@ -45,6 +69,13 @@ financeRouter.get(
           party: { id: p.partyId, slug: p.partySlug, name: p.partyName, code: p.partyCode, type: p.partyType },
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
+      summary: {
+        receiptsPaisa,
+        payoutsPaisa,
+        netPaisa: receiptsPaisa - payoutsPaisa,
+        totalCount: Number(summaryRow?.totalCount ?? 0),
+      },
     });
   })
 );
@@ -111,7 +142,7 @@ financeRouter.post(
     await assertDateUnlocked(orgId, data.payDate);
 
     const pay = await withTransaction(async (tx) => {
-      await requireOrgParty(tx, orgId, data.partyId);
+      await requireOrgParty(tx, orgId, data.partyId, true);
       await requireOrgAccount(tx, orgId, data.accountId);
 
       if (data.saleId) {
@@ -211,28 +242,150 @@ financeRouter.post(
   })
 );
 
+financeRouter.patch(
+  "/payments/:id",
+  requireOwner,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const body = readInput(updatePaymentSchema, req.body);
+
+    const updated = await withTransaction(async (tx) => {
+      const existing = await queryOne<any>(`SELECT * FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId], tx);
+      if (!existing) throw notFound("Payment not found");
+      await assertDateUnlocked(orgId, String(existing.payDate).slice(0, 10));
+      if (body.payDate) {
+        businessDate(body.payDate);
+        await assertDateUnlocked(orgId, body.payDate);
+      }
+
+      const nextDate = body.payDate ?? String(existing.payDate).slice(0, 10);
+      const nextRef = body.reference !== undefined ? body.reference?.trim() || null : existing.reference;
+      const saved = await queryOne<any>(
+        `UPDATE "Payment"
+         SET "payDate" = $1::date,
+             "method" = COALESCE($2, "method"),
+             "reference" = $3,
+             "notes" = CASE WHEN $4::boolean THEN $5 ELSE "notes" END
+         WHERE "id" = $6 AND "organizationId" = $7
+         RETURNING *`,
+        [nextDate, body.method ?? null, nextRef, body.notes !== undefined, body.notes?.trim() || null, id, orgId],
+        tx
+      );
+      await query(
+        `UPDATE "AccountTransaction"
+         SET "txnDate" = $1::date, "description" = $2
+         WHERE "organizationId" = $3 AND "referenceType" = 'PAYMENT' AND "referenceId" = $4`,
+        [nextDate, `${existing.direction} ${nextRef ?? ""}`.trim(), orgId, id],
+        tx
+      );
+      return saved;
+    });
+
+    await audit({ orgId, actorId: req.authUser.id, action: "PAYMENT_UPDATE", entityType: "PAYMENT", entityId: id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "PAYMENT", entityId: id, action: "updated" });
+    return res.json({ ok: true, payment: serialize(updated) });
+  })
+);
+
+financeRouter.delete(
+  "/payments/:id",
+  requireOwner,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+
+    const existing = await withTransaction(async (tx) => {
+      const pay = await queryOne<any>(`SELECT * FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId], tx);
+      if (!pay) throw notFound("Payment not found");
+      await assertDateUnlocked(orgId, String(pay.payDate).slice(0, 10));
+
+      const allocations = await query<{ saleId: string | null; purchaseId: string | null; amountPaisa: number }>(
+        `SELECT "saleId", "purchaseId", "amountPaisa" FROM "PaymentAllocation" WHERE "paymentId" = $1`,
+        [pay.id],
+        tx
+      );
+      for (const a of allocations) {
+        const amt = Number(a.amountPaisa);
+        if (amt <= 0) continue;
+        if (a.saleId) {
+          await query(
+            `UPDATE "Sale"
+             SET "paidPaisa" = GREATEST(0, "paidPaisa" - $1),
+                 "duePaisa" = LEAST("totalPaisa", "duePaisa" + $1),
+                 "updatedAt" = CURRENT_TIMESTAMP
+             WHERE "id" = $2 AND "organizationId" = $3 AND "status" = 'FINAL'`,
+            [amt, a.saleId, orgId],
+            tx
+          );
+        }
+        if (a.purchaseId) {
+          await query(
+            `UPDATE "Purchase"
+             SET "paidPaisa" = GREATEST(0, "paidPaisa" - $1),
+                 "duePaisa" = LEAST("totalPaisa", "duePaisa" + $1),
+                 "updatedAt" = CURRENT_TIMESTAMP
+             WHERE "id" = $2 AND "organizationId" = $3 AND "status" = 'FINAL'`,
+            [amt, a.purchaseId, orgId],
+            tx
+          );
+        }
+      }
+
+      await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'PAYMENT' AND "referenceId" = $2`, [orgId, pay.id], tx);
+      await query(`DELETE FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [pay.id, orgId], tx);
+      return pay;
+    });
+
+    await audit({ orgId, actorId: req.authUser.id, action: "PAYMENT_DELETE", entityType: "PAYMENT", entityId: id, oldJson: serialize(existing) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "PAYMENT", entityId: id, action: "deleted" });
+    return res.json({ ok: true, id });
+  })
+);
+
 financeRouter.get(
   "/expenses",
   requireAuth,
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
     const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 150, 500);
     const conds = [`e."organizationId" = $1`];
     const params: unknown[] = [req.authUser.orgId];
 
     if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`e."expenseDate" >= $${params.length}::date`); }
     if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`e."expenseDate" <= $${params.length}::date`); }
-    if (q.categoryId) { params.push(q.categoryId); conds.push(`e."categoryId" = $${params.length}`); }
-    params.push(Math.min(Number(q.limit) || 150, 500));
+    if (q.categoryId && q.categoryId !== "ALL") { params.push(q.categoryId); conds.push(`e."categoryId" = $${params.length}`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(e."description" ILIKE ${s} OR COALESCE(e."vendor",'') ILIKE ${s} OR COALESCE(e."reference",'') ILIKE ${s} OR c."name" ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
 
-    const rows = await query<any>(
-      `SELECT e.*, c."name" AS "catName", c."pnlGroup" AS "catGroup", c."code" AS "catCode"
-       FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
-       WHERE ${conds.join(" AND ")}
-       ORDER BY e."expenseDate" DESC, e."createdAt" DESC
-       LIMIT $${params.length}`,
-      params
-    );
+    const [rows, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT e.*, c."name" AS "catName", c."pnlGroup" AS "catGroup", c."code" AS "catCode"
+         FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY e."expenseDate" DESC, e."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+      queryOne<{ totalPaisa: number; directPaisa: number; totalCount: number }>(
+        `SELECT COALESCE(SUM(CASE WHEN c."direction" = 'EXPENSE' THEN e."amountPaisa" ELSE 0 END), 0) AS "totalPaisa",
+                COALESCE(SUM(CASE WHEN c."direction" = 'EXPENSE' AND c."pnlGroup" IN ('DIRECT_PRODUCTION', 'FACTORY_OVERHEAD') THEN e."amountPaisa" ELSE 0 END), 0) AS "directPaisa",
+                COUNT(*)::int AS "totalCount"
+         FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
+         WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
     return res.json({
       expenses: rows.map((e) =>
         serialize({
@@ -240,6 +393,12 @@ financeRouter.get(
           category: { id: e.categoryId, name: e.catName, pnlGroup: e.catGroup, code: e.catCode },
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
+      summary: {
+        totalPaisa: Number(summaryRow?.totalPaisa ?? 0),
+        directPaisa: Number(summaryRow?.directPaisa ?? 0),
+        totalCount: Number(summaryRow?.totalCount ?? 0),
+      },
     });
   })
 );
@@ -268,10 +427,11 @@ financeRouter.post(
         tx
       );
       if (data.accountId) {
+        const isIncome = category.direction === "INCOME";
         await query(
           `INSERT INTO "AccountTransaction" ("id","organizationId","accountId","txnDate","type","direction","amountPaisa","referenceType","referenceId","description","createdById")
-           VALUES ($1,$2,$3,$4::date,'PAYMENT',-1,$5,'EXPENSE',$6,$7,$8)`,
-          [newId(), orgId, data.accountId, data.expenseDate, amt, expId, data.description, userId],
+           VALUES ($1,$2,$3,$4::date,$5::"AccountTxnType",$6,$7,'EXPENSE',$8,$9,$10)`,
+          [newId(), orgId, data.accountId, data.expenseDate, isIncome ? "RECEIPT" : "PAYMENT", isIncome ? 1 : -1, amt, expId, data.description, userId],
           tx
         );
       }
@@ -293,6 +453,86 @@ financeRouter.post(
       realtime.emitAlertCreated({ orgId, alertId: a.id, type: a.type, severity: a.severity, title: a.title, message: a.message });
     }
     return res.status(201).json({ ok: true, expense: serialize(exp) });
+  })
+);
+
+financeRouter.patch(
+  "/expenses/:id",
+  requireOwner,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const body = readInput(updateExpenseSchema, req.body);
+
+    const updated = await withTransaction(async (tx) => {
+      const existing = await queryOne<any>(`SELECT * FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId], tx);
+      if (!existing) throw notFound("Expense not found");
+      await assertDateUnlocked(orgId, String(existing.expenseDate).slice(0, 10));
+      if (body.expenseDate) {
+        businessDate(body.expenseDate);
+        await assertDateUnlocked(orgId, body.expenseDate);
+      }
+
+      const nextCategoryId = body.categoryId ?? existing.categoryId;
+      const category = await queryOne<any>(`SELECT * FROM "ExpenseCategory" WHERE "id" = $1 AND "organizationId" = $2`, [nextCategoryId, orgId], tx);
+      if (!category) throw new Error("Expense category not found");
+
+      const nextAccountId = body.accountId !== undefined ? body.accountId : existing.accountId;
+      if (nextAccountId) await requireOrgAccount(tx, orgId, nextAccountId);
+
+      const nextDate = body.expenseDate ?? String(existing.expenseDate).slice(0, 10);
+      const nextDesc = body.description !== undefined ? body.description.trim() : existing.description;
+      const nextAmt = body.amount !== undefined ? positivePaisa(body.amount) : Number(existing.amountPaisa);
+      const nextMethod = body.method ?? existing.method;
+
+      const saved = await queryOne<any>(
+        `UPDATE "Expense"
+         SET "expenseDate" = $1::date,
+             "categoryId" = $2,
+             "description" = $3,
+             "amountPaisa" = $4,
+             "method" = $5,
+             "accountId" = $6,
+             "vendor" = CASE WHEN $7::boolean THEN $8 ELSE "vendor" END,
+             "reference" = CASE WHEN $9::boolean THEN $10 ELSE "reference" END,
+             "notes" = CASE WHEN $11::boolean THEN $12 ELSE "notes" END
+         WHERE "id" = $13 AND "organizationId" = $14
+         RETURNING *`,
+        [
+          nextDate,
+          nextCategoryId,
+          nextDesc,
+          nextAmt,
+          nextMethod,
+          nextAccountId || null,
+          body.vendor !== undefined,
+          body.vendor?.trim() || null,
+          body.reference !== undefined,
+          body.reference?.trim() || null,
+          body.notes !== undefined,
+          body.notes?.trim() || null,
+          id,
+          orgId,
+        ],
+        tx
+      );
+
+      await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'EXPENSE' AND "referenceId" = $2`, [orgId, id], tx);
+      if (nextAccountId) {
+        const isIncome = category.direction === "INCOME";
+        await query(
+          `INSERT INTO "AccountTransaction" ("id","organizationId","accountId","txnDate","type","direction","amountPaisa","referenceType","referenceId","description","createdById")
+           VALUES ($1,$2,$3,$4::date,$5::"AccountTxnType",$6,$7,'EXPENSE',$8,$9,$10)`,
+          [newId(), orgId, nextAccountId, nextDate, isIncome ? "RECEIPT" : "PAYMENT", isIncome ? 1 : -1, nextAmt, id, nextDesc, req.authUser.id],
+          tx
+        );
+      }
+      return { ...saved, category };
+    });
+
+    await audit({ orgId, actorId: req.authUser.id, action: "EXPENSE_UPDATE", entityType: "EXPENSE", entityId: id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "EXPENSE", entityId: id, action: "updated" });
+    return res.json({ ok: true, expense: serialize(updated) });
   })
 );
 
@@ -356,6 +596,36 @@ financeRouter.post(
   })
 );
 
+financeRouter.patch(
+  "/salaries/:id",
+  requirePermission(canManageSalaries, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const body = readInput(updateSalarySchema, req.body);
+    const existing = await queryOne<any>(`SELECT * FROM "Salary" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    if (!existing) throw notFound("Salary record not found");
+    const updated = await queryOne<any>(
+      `UPDATE "Salary"
+       SET "name" = COALESCE($1, "name"),
+           "designation" = COALESCE($2, "designation"),
+           "monthlySalaryPaisa" = COALESCE($3, "monthlySalaryPaisa"),
+           "updatedAt" = CURRENT_TIMESTAMP
+       WHERE "id" = $4 AND "organizationId" = $5
+       RETURNING *`,
+      [
+        body.name?.trim() ?? null,
+        body.designation?.trim() ?? null,
+        body.monthlySalaryTaka !== undefined ? positivePaisa(body.monthlySalaryTaka, "Monthly salary") : null,
+        id,
+        orgId,
+      ]
+    );
+    await audit({ orgId, actorId: req.authUser.id, action: "SALARY_UPDATE", entityType: "SALARY", entityId: id });
+    return res.json({ ok: true, salary: serialize(updated) });
+  })
+);
+
 financeRouter.delete(
   "/salaries/:id",
   requirePermission(canManageSalaries, "Owner only"),
@@ -371,19 +641,57 @@ financeRouter.get(
   "/accounts",
   requireAuth,
   asyncHandler(async (req, res) => {
+    const q = req.query as Record<string, string | undefined>;
     const orgId = req.authUser.orgId;
-    const rows = await query<any>(
-      `SELECT a.*,
-              a."openingPaisa" + COALESCE((
-                SELECT SUM(t."amountPaisa" * t."direction") FROM "AccountTransaction" t
-                WHERE t."organizationId" = a."organizationId" AND t."accountId" = a."id"
-              ), 0) AS "balancePaisa"
-       FROM "FinancialAccount" a
-       WHERE a."organizationId" = $1 AND a."isActive" = true
-       ORDER BY a."createdAt" ASC`,
-      [orgId]
-    );
-    return res.json({ accounts: serialize(rows) });
+    const { page, limit, offset } = parsePagination(q, 200, 500);
+    const conds = [`a."organizationId" = $1`, `a."isActive" = true`];
+    const params: unknown[] = [orgId];
+    if (q.type && q.type !== "ALL") { params.push(q.type); conds.push(`a."type" = $${params.length}::"AccountType"`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(a."name" ILIKE ${s} OR COALESCE(a."provider",'') ILIKE ${s} OR COALESCE(a."numberRef",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow, allRows] = await Promise.all([
+      query<any>(
+        `SELECT a.*,
+                a."openingPaisa" + COALESCE((
+                  SELECT SUM(t."amountPaisa" * t."direction") FROM "AccountTransaction" t
+                  WHERE t."organizationId" = a."organizationId" AND t."accountId" = a."id"
+                ), 0) AS "balancePaisa"
+         FROM "FinancialAccount" a
+         WHERE ${conds.join(" AND ")}
+         ORDER BY a."createdAt" ASC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "FinancialAccount" a WHERE ${conds.join(" AND ")}`, countParams),
+      query<{ type: string; balancePaisa: number }>(
+        `SELECT a."type",
+                a."openingPaisa" + COALESCE((
+                  SELECT SUM(t."amountPaisa" * t."direction") FROM "AccountTransaction" t
+                  WHERE t."organizationId" = a."organizationId" AND t."accountId" = a."id"
+                ), 0) AS "balancePaisa"
+         FROM "FinancialAccount" a
+         WHERE a."organizationId" = $1 AND a."isActive" = true`,
+        [orgId]
+      ),
+    ]);
+    const totalBalancePaisa = allRows.reduce((s, a) => s + Number(a.balancePaisa || 0), 0);
+    const cashTotalPaisa = allRows.filter((a) => a.type === "CASH").reduce((s, a) => s + Number(a.balancePaisa || 0), 0);
+    return res.json({
+      accounts: serialize(rows),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
+      summary: {
+        totalCount: allRows.length,
+        totalBalancePaisa,
+        cashTotalPaisa,
+        bankTotalPaisa: totalBalancePaisa - cashTotalPaisa,
+      },
+    });
   })
 );
 
@@ -402,19 +710,124 @@ financeRouter.post(
   })
 );
 
+financeRouter.patch(
+  "/accounts/:id",
+  requirePermission(canManageAccounts, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const body = readInput(updateAccountSchema, req.body);
+    const existing = await queryOne<any>(`SELECT * FROM "FinancialAccount" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    if (!existing) throw notFound("Account not found");
+
+    const updated = await queryOne<any>(
+      `UPDATE "FinancialAccount"
+       SET "name" = COALESCE($1, "name"),
+           "type" = COALESCE($2::"AccountType", "type"),
+           "provider" = CASE WHEN $3::boolean THEN $4 ELSE "provider" END,
+           "numberRef" = CASE WHEN $5::boolean THEN $6 ELSE "numberRef" END,
+           "openingPaisa" = COALESCE($7, "openingPaisa")
+       WHERE "id" = $8 AND "organizationId" = $9
+       RETURNING *`,
+      [
+        body.name?.trim() ?? null,
+        body.type ?? null,
+        body.provider !== undefined,
+        body.provider?.trim() || null,
+        body.numberRef !== undefined,
+        body.numberRef?.trim() || null,
+        body.openingTaka !== undefined ? Math.round(body.openingTaka * 100) : null,
+        id,
+        orgId,
+      ]
+    );
+    await audit({ orgId, actorId: req.authUser.id, action: "ACCOUNT_UPDATE", entityType: "ACCOUNT", entityId: id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "ACCOUNT", entityId: id, action: "updated" });
+    return res.json({ ok: true, account: serialize(updated) });
+  })
+);
+
+financeRouter.delete(
+  "/accounts/:id",
+  requirePermission(canManageAccounts, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const existing = await queryOne<any>(`SELECT * FROM "FinancialAccount" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    if (!existing) throw notFound("Account not found");
+
+    const [txns, trs, recs, sales, purchases, payments, expenses] = await Promise.all([
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "AccountTransaction" WHERE "organizationId" = $1 AND "accountId" = $2`, [orgId, id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "AccountTransfer" WHERE "organizationId" = $1 AND ("fromAccountId" = $2 OR "toAccountId" = $2)`, [orgId, id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "BankReconciliation" WHERE "organizationId" = $1 AND "accountId" = $2`, [orgId, id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Sale" WHERE "organizationId" = $1 AND "accountId" = $2`, [orgId, id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Purchase" WHERE "organizationId" = $1 AND "accountId" = $2`, [orgId, id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Payment" WHERE "organizationId" = $1 AND "accountId" = $2`, [orgId, id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Expense" WHERE "organizationId" = $1 AND "accountId" = $2`, [orgId, id]),
+    ]);
+
+    const hasHistory =
+      (txns?.cnt ?? 0) > 0 ||
+      (trs?.cnt ?? 0) > 0 ||
+      (recs?.cnt ?? 0) > 0 ||
+      (sales?.cnt ?? 0) > 0 ||
+      (purchases?.cnt ?? 0) > 0 ||
+      (payments?.cnt ?? 0) > 0 ||
+      (expenses?.cnt ?? 0) > 0;
+
+    if (hasHistory) {
+      await query(`UPDATE "FinancialAccount" SET "isActive" = false WHERE "id" = $1`, [id]);
+      await audit({ orgId, actorId: req.authUser.id, action: "ACCOUNT_ARCHIVE", entityType: "ACCOUNT", entityId: id });
+      realtime.emitDashboardUpdated({ orgId, entityType: "ACCOUNT", entityId: id, action: "updated" });
+      return res.json({ ok: true, archived: true });
+    }
+
+    await query(`DELETE FROM "FinancialAccount" WHERE "id" = $1`, [id]);
+    await audit({ orgId, actorId: req.authUser.id, action: "ACCOUNT_DELETE", entityType: "ACCOUNT", entityId: id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "ACCOUNT", entityId: id, action: "deleted" });
+    return res.json({ ok: true, deleted: true });
+  })
+);
+
 financeRouter.get(
   "/transfers",
   requirePermission(canManageAccounts, "Owner only"),
   asyncHandler(async (req, res) => {
-    const rows = await query<any>(
-      `SELECT t.*, fa."name" AS "fromName", ta."name" AS "toName"
-       FROM "AccountTransfer" t
-       JOIN "FinancialAccount" fa ON fa."id" = t."fromAccountId"
-       JOIN "FinancialAccount" ta ON ta."id" = t."toAccountId"
-       WHERE t."organizationId" = $1
-       ORDER BY t."transferDate" DESC, t."createdAt" DESC LIMIT 100`,
-      [req.authUser.orgId]
-    );
+    const q = req.query as Record<string, string | undefined>;
+    const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 100, 500);
+    const conds = [`t."organizationId" = $1`];
+    const params: unknown[] = [req.authUser.orgId];
+    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`t."transferDate" >= $${params.length}::date`); }
+    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`t."transferDate" <= $${params.length}::date`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(fa."name" ILIKE ${s} OR ta."name" ILIKE ${s} OR COALESCE(t."notes",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow] = await Promise.all([
+      query<any>(
+        `SELECT t.*, fa."name" AS "fromName", ta."name" AS "toName"
+         FROM "AccountTransfer" t
+         JOIN "FinancialAccount" fa ON fa."id" = t."fromAccountId"
+         JOIN "FinancialAccount" ta ON ta."id" = t."toAccountId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY t."transferDate" DESC, t."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total
+         FROM "AccountTransfer" t
+         JOIN "FinancialAccount" fa ON fa."id" = t."fromAccountId"
+         JOIN "FinancialAccount" ta ON ta."id" = t."toAccountId"
+         WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
     return res.json({
       transfers: rows.map((t) =>
         serialize({
@@ -423,6 +836,7 @@ financeRouter.get(
           toAccount: { id: t.toAccountId, name: t.toName },
         })
       ),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
     });
   })
 );
@@ -467,18 +881,62 @@ financeRouter.post(
   })
 );
 
+financeRouter.delete(
+  "/transfers/:id",
+  requirePermission(canManageAccounts, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const existing = await queryOne<any>(`SELECT * FROM "AccountTransfer" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    if (!existing) throw notFound("Transfer not found");
+    await assertDateUnlocked(orgId, String(existing.transferDate).slice(0, 10));
+
+    await withTransaction(async (tx) => {
+      await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'TRANSFER' AND "referenceId" = $2`, [orgId, id], tx);
+      await query(`DELETE FROM "AccountTransfer" WHERE "id" = $1`, [id], tx);
+    });
+    await audit({ orgId, actorId: req.authUser.id, action: "TRANSFER_DELETE", entityType: "TRANSFER", entityId: id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "ACCOUNT", entityId: id, action: "deleted" });
+    return res.json({ ok: true, id });
+  })
+);
+
 financeRouter.get(
   "/reconciliations",
   requirePermission(canReconcile, "Owner only"),
   asyncHandler(async (req, res) => {
-    const rows = await query<any>(
-      `SELECT r.*, a."name" AS "accountName"
-       FROM "BankReconciliation" r JOIN "FinancialAccount" a ON a."id" = r."accountId"
-       WHERE r."organizationId" = $1 ORDER BY r."reconDate" DESC, r."createdAt" DESC LIMIT 100`,
-      [req.authUser.orgId]
-    );
+    const q = req.query as Record<string, string | undefined>;
+    const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 100, 500);
+    const conds = [`r."organizationId" = $1`];
+    const params: unknown[] = [req.authUser.orgId];
+    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`r."reconDate" >= $${params.length}::date`); }
+    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`r."reconDate" <= $${params.length}::date`); }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(a."name" ILIKE ${s} OR COALESCE(r."notes",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow] = await Promise.all([
+      query<any>(
+        `SELECT r.*, a."name" AS "accountName"
+         FROM "BankReconciliation" r JOIN "FinancialAccount" a ON a."id" = r."accountId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY r."reconDate" DESC, r."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total FROM "BankReconciliation" r JOIN "FinancialAccount" a ON a."id" = r."accountId" WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
     return res.json({
       reconciliations: rows.map((r) => serialize({ ...r, account: { id: r.accountId, name: r.accountName } })),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
     });
   })
 );
@@ -513,5 +971,19 @@ financeRouter.post(
       if (alert) realtime.emitAlertCreated({ orgId, alertId: alert.id, type: alert.type, severity: alert.severity, title: alert.title, message: alert.message });
     }
     return res.status(201).json({ ok: true, reconciliation: serialize(rec) });
+  })
+);
+
+financeRouter.delete(
+  "/reconciliations/:id",
+  requirePermission(canReconcile, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const existing = await queryOne<any>(`SELECT "id" FROM "BankReconciliation" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    if (!existing) throw notFound("Reconciliation not found");
+    await query(`DELETE FROM "BankReconciliation" WHERE "id" = $1`, [id]);
+    await audit({ orgId, actorId: req.authUser.id, action: "RECONCILIATION_DELETE", entityType: "RECONCILIATION", entityId: id });
+    return res.json({ ok: true, id });
   })
 );

@@ -17,6 +17,7 @@ import { audit } from "../../lib/audit";
 import { AppError, asyncHandler, conflict, notFound } from "../../lib/errors";
 import { assertDateUnlocked } from "../../lib/guards";
 import { writeMovement } from "../../lib/inventory";
+import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
@@ -79,15 +80,90 @@ export async function getPricingOverview(orgId: string): Promise<{
   const effectiveDefaults: PricingInputs = { ...defaults };
   if (!effectiveDefaults.rawMaterialId && rawMaterials[0]) effectiveDefaults.rawMaterialId = rawMaterials[0].id;
   const defaultRaw = rawById.get(effectiveDefaults.rawMaterialId);
-  if (defaultRaw && effectiveDefaults.rawRatePerKg <= 0) effectiveDefaults.rawRatePerKg = defaultRaw.avgCostPerKg;
+  if (defaultRaw && (effectiveDefaults.rawRatePerKg <= 0 || effectiveDefaults.rawRatePerKg === PRICING_DEFAULTS.rawRatePerKg)) {
+    effectiveDefaults.rawRatePerKg = defaultRaw.avgCostPerKg > 0 ? defaultRaw.avgCostPerKg : effectiveDefaults.rawRatePerKg;
+  }
 
-  const rows: PricingProductRow[] = products.map((p) => {
+  // Joint-product costing for flour mill outputs (Finished Goods + By-Products share wheat & milling cost by Relative Sales Value)
+  const outputProducts = products.filter((p) => p.type !== "RAW_MATERIAL" && p.type !== "WASTE" && (p.sellable || p.producible));
+  const finishedItems = outputProducts.filter((p) => p.type === "FINISHED_GOOD");
+  const byProductItems = outputProducts.filter((p) => p.type === "BY_PRODUCT");
+
+  const directOverheadPerKg =
+    effectiveDefaults.electricityPerKg +
+    effectiveDefaults.laborPerKg +
+    effectiveDefaults.fuelPerKg +
+    effectiveDefaults.packagingPerKg +
+    effectiveDefaults.transportPerKg +
+    effectiveDefaults.otherOverheadPerKg;
+  const totalRecoveryKg = Math.min(99, Math.max(effectiveDefaults.yieldPct, 100 - effectiveDefaults.wastagePct));
+  const flourPoolKg = byProductItems.length > 0 ? effectiveDefaults.yieldPct : totalRecoveryKg;
+  const byProductPoolKg = byProductItems.length > 0 ? Math.max(0, totalRecoveryKg - flourPoolKg) : 0;
+  const batchTotalCost = 100 * effectiveDefaults.rawRatePerKg + totalRecoveryKg * directOverheadPerKg;
+
+  const estimatedSalesValueTotal = outputProducts.reduce((sum, p) => {
+    const rate = Number(p.defaultRatePaisa || 0) / 100;
+    const shareKg =
+      p.type === "BY_PRODUCT"
+        ? byProductItems.length > 0
+          ? byProductPoolKg / byProductItems.length
+          : 0
+        : finishedItems.length > 0
+          ? flourPoolKg / finishedItems.length
+          : 0;
+    return sum + shareKg * rate;
+  }, 0);
+  const jointCostRatio = estimatedSalesValueTotal > 0 ? batchTotalCost / estimatedSalesValueTotal : 0;
+
+  const rows: PricingProductRow[] = outputProducts.map((p) => {
     const profile = parsePricing(settingMap.get(`${PROFILE_PREFIX}${p.id}`));
-    const base: PricingInputs = { ...(profile ?? effectiveDefaults) };
-    if (!base.rawMaterialId && rawMaterials[0]) base.rawMaterialId = rawMaterials[0].id;
-    const raw = rawById.get(base.rawMaterialId);
-    if (raw && (!profile || base.rawRatePerKg <= 0)) base.rawRatePerKg = raw.avgCostPerKg;
     const bagKg = p.bagKg ? Number(p.bagKg) : 50;
+    const bal = balanceMap.get(p.id);
+    const stockQty = bal ? Number(bal.qtyBaseKg) : 0;
+    const stockVal = bal ? Number(bal.valuePaisa) : 0;
+    const wacPerKg = stockQty > 0 && stockVal > 0 ? stockVal / stockQty / 100 : 0;
+    const currentRateTaka = Number(p.defaultRatePaisa || 0) / 100;
+
+    if (profile) {
+      const base: PricingInputs = { ...profile };
+      if (!base.rawMaterialId && rawMaterials[0]) base.rawMaterialId = rawMaterials[0].id;
+      const raw = rawById.get(base.rawMaterialId);
+      if (raw && base.rawRatePerKg <= 0) base.rawRatePerKg = raw.avgCostPerKg;
+      return {
+        id: p.id,
+        code: p.code,
+        name: p.nameEn,
+        type: p.type,
+        bagKg,
+        currentRatePaisa: Number(p.defaultRatePaisa),
+        sellable: p.sellable,
+        producible: p.producible,
+        profile,
+        result: computePricing(base, bagKg),
+      };
+    }
+
+    // Use live Production WAC if in stock; otherwise use Joint-Product Relative Sales Value estimate
+    let productionCostPerKg = 0;
+    let costSource: "WAC" | "JOINT_ESTIMATE" | "DEFAULT" = "DEFAULT";
+    if (wacPerKg > 0) {
+      productionCostPerKg = wacPerKg;
+      costSource = "WAC";
+    } else if (jointCostRatio > 0 && currentRateTaka > 0) {
+      productionCostPerKg = currentRateTaka * jointCostRatio;
+      costSource = "JOINT_ESTIMATE";
+    } else {
+      const fallback = computePricing(effectiveDefaults, bagKg);
+      productionCostPerKg = fallback.productionCostPerKg;
+      costSource = "DEFAULT";
+    }
+
+    const markupPerKg = productionCostPerKg * (effectiveDefaults.markupPct / 100);
+    const priceBeforeVatPerKg = productionCostPerKg + markupPerKg;
+    const vatPerKg = priceBeforeVatPerKg * (effectiveDefaults.vatPct / 100);
+    const sellingPricePerKg = priceBeforeVatPerKg + vatPerKg;
+    const grossMarginPct = sellingPricePerKg > 0 ? ((sellingPricePerKg - productionCostPerKg) / sellingPricePerKg) * 100 : 0;
+
     return {
       id: p.id,
       code: p.code,
@@ -97,8 +173,22 @@ export async function getPricingOverview(orgId: string): Promise<{
       currentRatePaisa: Number(p.defaultRatePaisa),
       sellable: p.sellable,
       producible: p.producible,
-      profile,
-      result: computePricing(base, bagKg),
+      profile: null,
+      result: {
+        rawKgPerOutputKg: totalRecoveryKg > 0 ? 100 / totalRecoveryKg : 100 / effectiveDefaults.yieldPct,
+        rawCostPerKg: Math.max(0, productionCostPerKg - directOverheadPerKg),
+        directCostPerKg: directOverheadPerKg,
+        wastageCostPerKg: 0,
+        productionCostPerKg,
+        markupPerKg,
+        priceBeforeVatPerKg,
+        vatPerKg,
+        sellingPricePerKg,
+        grossMarginPct,
+        sellingPricePerBag: sellingPricePerKg * bagKg,
+        productionCostPerBag: productionCostPerKg * bagKg,
+        costSource,
+      } as any,
     };
   });
 
@@ -143,28 +233,59 @@ productsRouter.get(
   "/products",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const { type, sellable, purchasable, activeOnly } = req.query as Record<string, string | undefined>;
+    const q = req.query as Record<string, string | undefined>;
+    const { type, sellable, purchasable, activeOnly, search, categoryId } = q;
+    const orgId = req.authUser.orgId;
+    const { page, limit, offset } = parsePagination(q, 500, 500);
+
     const conds = [`p."organizationId" = $1`];
-    const params: unknown[] = [req.authUser.orgId];
+    const params: unknown[] = [orgId];
     if (activeOnly !== "false") conds.push(`p."isActive" = true`);
-    if (type) { params.push(type); conds.push(`p."type" = $${params.length}::"ProductType"`); }
+    if (type && type !== "ALL") { params.push(type); conds.push(`p."type" = $${params.length}::"ProductType"`); }
+    if (categoryId) { params.push(categoryId); conds.push(`p."categoryId" = $${params.length}`); }
     if (sellable === "true") conds.push(`p."sellable" = true`);
     if (purchasable === "true") conds.push(`p."purchasable" = true`);
+    if (search?.trim()) {
+      params.push(`%${search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(p."nameEn" ILIKE ${s} OR COALESCE(p."nameBn",'') ILIKE ${s} OR p."code" ILIKE ${s})`);
+    }
 
-    const rows = await query<any>(
-      `SELECT p.*,
-              u."code" AS "baseUnitCode", u."name" AS "baseUnitName",
-              c."name" AS "categoryName",
-              COALESCE(ib."qtyBaseKg", 0) AS "currentKg",
-              COALESCE(ib."valuePaisa", 0) AS "valuePaisa"
-       FROM "Product" p
-       LEFT JOIN "Unit" u ON u."id" = p."baseUnitId"
-       LEFT JOIN "ProductCategory" c ON c."id" = p."categoryId"
-       LEFT JOIN "InventoryBalance" ib ON ib."organizationId" = p."organizationId" AND ib."productId" = p."id"
-       WHERE ${conds.join(" AND ")}
-       ORDER BY p."code" ASC`,
-      params
-    );
+    const countParams = [...params];
+    params.push(limit, offset);
+    const limitIdx = params.length - 1;
+    const offsetIdx = params.length;
+
+    const [rows, countRow, summaryRow] = await Promise.all([
+      query<any>(
+        `SELECT p.*,
+                u."code" AS "baseUnitCode", u."name" AS "baseUnitName",
+                c."name" AS "categoryName",
+                COALESCE(ib."qtyBaseKg", 0) AS "currentKg",
+                COALESCE(ib."valuePaisa", 0) AS "valuePaisa"
+         FROM "Product" p
+         LEFT JOIN "Unit" u ON u."id" = p."baseUnitId"
+         LEFT JOIN "ProductCategory" c ON c."id" = p."categoryId"
+         LEFT JOIN "InventoryBalance" ib ON ib."organizationId" = p."organizationId" AND ib."productId" = p."id"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY p."code" ASC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        params
+      ),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "Product" p WHERE ${conds.join(" AND ")}`, countParams),
+      queryOne<{ activeCount: number; finishedCount: number; totalValuePaisa: number; lowStockCount: number }>(
+        `SELECT COUNT(*) FILTER (WHERE p."isActive" = true)::int AS "activeCount",
+                COUNT(*) FILTER (WHERE p."isActive" = true AND p."type" = 'FINISHED_GOOD')::int AS "finishedCount",
+                COALESCE(SUM(COALESCE(ib."valuePaisa", 0)), 0) AS "totalValuePaisa",
+                COUNT(*) FILTER (WHERE p."isActive" = true AND p."reorderKg" IS NOT NULL AND p."reorderKg" > 0 AND COALESCE(ib."qtyBaseKg", 0) <= p."reorderKg")::int AS "lowStockCount"
+         FROM "Product" p
+         LEFT JOIN "InventoryBalance" ib ON ib."organizationId" = p."organizationId" AND ib."productId" = p."id"
+         WHERE p."organizationId" = $1`,
+        [orgId]
+      ),
+    ]);
+
+    const total = Number(countRow?.total ?? rows.length);
     return res.json({
       products: rows.map((p) =>
         serialize({
@@ -175,6 +296,13 @@ productsRouter.get(
           valuePaisa: Number(p.valuePaisa ?? 0),
         })
       ),
+      pagination: buildPagination(total, page, limit),
+      summary: {
+        activeCount: Number(summaryRow?.activeCount ?? 0),
+        finishedCount: Number(summaryRow?.finishedCount ?? 0),
+        totalValuePaisa: Number(summaryRow?.totalValuePaisa ?? 0),
+        lowStockCount: Number(summaryRow?.lowStockCount ?? 0),
+      },
     });
   })
 );
@@ -183,19 +311,38 @@ productsRouter.get(
   "/products/categories",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const [categories, units] = await Promise.all([
+    const q = req.query as Record<string, string | undefined>;
+    const orgId = req.authUser.orgId;
+    const { page, limit, offset } = parsePagination(q, 500, 500);
+    const conds = [`c."organizationId" = $1`];
+    const params: unknown[] = [orgId];
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(c."name" ILIKE ${s} OR COALESCE(c."nameBn",'') ILIKE ${s})`);
+    }
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [categories, countRow, units] = await Promise.all([
       query<any>(
         `SELECT c.*, COUNT(p."id")::int AS "usageCount"
          FROM "ProductCategory" c
          LEFT JOIN "Product" p ON p."categoryId" = c."id"
-         WHERE c."organizationId" = $1
+         WHERE ${conds.join(" AND ")}
          GROUP BY c."id"
-         ORDER BY c."name" ASC`,
-        [req.authUser.orgId]
+         ORDER BY c."name" ASC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
       ),
-      query(`SELECT * FROM "Unit" WHERE "organizationId" = $1 ORDER BY "code" ASC`, [req.authUser.orgId]),
+      queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM "ProductCategory" c WHERE ${conds.join(" AND ")}`, countParams),
+      query(`SELECT * FROM "Unit" WHERE "organizationId" = $1 ORDER BY "code" ASC`, [orgId]),
     ]);
-    return res.json({ categories: serialize(categories), units: serialize(units) });
+    return res.json({
+      categories: serialize(categories),
+      units: serialize(units),
+      pagination: buildPagination(Number(countRow?.total ?? categories.length), page, limit),
+    });
   })
 );
 
