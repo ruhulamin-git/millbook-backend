@@ -193,7 +193,10 @@ export const reconciliationSchema = z.object({
 
 export const voidDocumentSchema = z.object({ reason: z.string().trim().min(3, "Reason is required").max(1000) });
 export const reasonOptionalSchema = z.object({ reason: z.string().trim().max(1000).optional() });
-export const alertAckSchema = z.object({ resolution: z.string().trim().max(1000).optional() });
+export const alertAckSchema = z.object({
+  resolution: z.string().trim().max(1000).optional(),
+  status: z.enum(["ACKNOWLEDGED", "RESOLVED"]).optional(),
+});
 export const viewAsSchema = z.object({ role: z.enum(["OWNER", "MANAGER", "CLEAR"]).nullable().optional() });
 
 export const investorCapitalSchema = z.object({

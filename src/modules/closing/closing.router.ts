@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { closingInput, readInput } from "../../domain/api-input";
-import { canApproveClosing, canCreatePayment, PERMISSION_KEYS } from "../../domain/permissions";
+import { canApproveClosing, PERMISSION_KEYS } from "../../domain/permissions";
 import { reasonOptionalSchema, voidDocumentSchema } from "../../domain/schemas";
 import { audit, notifyOwner } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
@@ -11,6 +11,11 @@ import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
+
+function localTodayIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 async function computeClosingSummary(orgId: string, dateStr: string, manualOpening: number | null) {
   const [cashOpen, bankOpen, priorCash, priorBank, todayTxns] = await Promise.all([
@@ -90,7 +95,7 @@ closingRouter.get(
   "/preview",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const dateStr = String(req.query.date || new Date().toISOString().slice(0, 10));
+    const dateStr = String(req.query.date || localTodayIso());
     businessDate(dateStr);
     const calc = await computeClosingSummary(req.authUser.orgId, dateStr, null);
     const existing = await queryOne(`SELECT * FROM "DailyClosing" WHERE "organizationId" = $1 AND "businessDate" = $2::date`, [req.authUser.orgId, dateStr]);
@@ -108,7 +113,7 @@ closingRouter.get(
 
 closingRouter.post(
   "/",
-  requirePermission(canCreatePayment),
+  requirePermissionKey(PERMISSION_KEYS.CLOSING_SUBMIT),
   asyncHandler(async (req, res) => {
     const data = readInput(closingInput, req.body);
     const orgId = req.authUser.orgId;
@@ -116,6 +121,8 @@ closingRouter.post(
     const actual = nonnegativePaisa(data.actualCash, "Cash count");
     const manualOpening = data.openingCash !== undefined ? nonnegativePaisa(data.openingCash, "Opening cash") : null;
     const { openingCash, expected, summary } = await computeClosingSummary(orgId, data.businessDate, manualOpening);
+    const variance = actual - expected;
+    let varianceAlert: { id: string; type: string; severity: "INFO" | "WARNING" | "CRITICAL"; title: string; message: string } | null = null;
 
     const row = await withTransaction(async (tx) => {
       const current = await queryOne<any>(
@@ -131,13 +138,13 @@ closingRouter.post(
              SET "status" = 'SUBMITTED', "openingCashPaisa" = $1, "expectedCashPaisa" = $2, "actualCashPaisa" = $3,
                  "variancePaisa" = $4, "summaryJson" = $5, "notes" = $6, "submittedById" = $7
              WHERE "id" = $8 RETURNING *`,
-            [openingCash, expected, actual, actual - expected, JSON.stringify(summary), data.notes ?? null, req.authUser.id, current.id],
+            [openingCash, expected, actual, variance, JSON.stringify(summary), data.notes ?? null, req.authUser.id, current.id],
             tx
           )
         : await queryOne<any>(
             `INSERT INTO "DailyClosing" ("id","organizationId","businessDate","status","openingCashPaisa","expectedCashPaisa","actualCashPaisa","variancePaisa","summaryJson","notes","submittedById")
              VALUES ($1,$2,$3::date,'SUBMITTED',$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-            [newId(), orgId, data.businessDate, openingCash, expected, actual, actual - expected, JSON.stringify(summary), data.notes ?? null, req.authUser.id],
+            [newId(), orgId, data.businessDate, openingCash, expected, actual, variance, JSON.stringify(summary), data.notes ?? null, req.authUser.id],
             tx
           );
 
@@ -147,13 +154,45 @@ closingRouter.post(
         [orgId, saved.id],
         tx
       );
+
+      // Automatically raise a CASH_VARIANCE anti-fraud alert whenever counted drawer cash differs from system ledger
+      if (variance !== 0) {
+        const absTaka = Math.abs(variance) / 100;
+        const severity: "CRITICAL" | "WARNING" = absTaka >= 1000 ? "CRITICAL" : "WARNING";
+        const kind = variance < 0 ? "Cash Shortage" : "Cash Excess";
+        varianceAlert = await queryOne<any>(
+          `INSERT INTO "Alert" ("id","organizationId","type","severity","title","message","entityType","entityId","status")
+           VALUES ($1,$2,'CASH_VARIANCE',$3,$4,$5,'DAILY_CLOSING',$6,'OPEN') RETURNING *`,
+          [
+            newId(),
+            orgId,
+            severity,
+            `${kind} on Daily Closing (${data.businessDate})`,
+            `Expected ৳${(expected / 100).toLocaleString()} vs Counted ৳${(actual / 100).toLocaleString()} (Variance: ${variance > 0 ? "+" : "-"}৳${absTaka.toLocaleString()}).`,
+            saved.id,
+          ],
+          tx
+        );
+      }
       return saved;
     });
 
-    await audit({ orgId, actorId: req.authUser.id, action: "CLOSING_SUBMIT", entityType: "CLOSING", entityId: row.id });
-    await notifyOwner(orgId, `Daily closing submitted (${data.businessDate})`, `Counted: ৳${(actual / 100).toLocaleString()}`);
+    await audit({
+      orgId,
+      actorId: req.authUser.id,
+      actorRole: req.authUser.role,
+      action: "CLOSING_SUBMIT",
+      entityType: "CLOSING",
+      entityId: row.id,
+      newJson: { businessDate: data.businessDate, openingCashPaisa: openingCash, expectedCashPaisa: expected, actualCashPaisa: actual, variancePaisa: variance },
+    });
+    await notifyOwner(orgId, `Daily closing submitted (${data.businessDate})`, `Counted: ৳${(actual / 100).toLocaleString()}${variance !== 0 ? ` (Variance: ${variance > 0 ? "+" : "-"}৳${(Math.abs(variance) / 100).toLocaleString()})` : " (Matched)"}`);
     realtime.emitApprovalPending({ orgId, kind: "CLOSING", entityId: row.id, status: "SUBMITTED", actorName: req.authUser.name });
     realtime.emitClosingUpdated({ orgId, businessDate: data.businessDate, status: "SUBMITTED" });
+    if (varianceAlert) {
+      const a = varianceAlert as { id: string; type: string; severity: "INFO" | "WARNING" | "CRITICAL"; title: string; message: string };
+      realtime.emitAlertCreated({ orgId, alertId: a.id, type: a.type, severity: a.severity, title: a.title, message: a.message });
+    }
     return res.status(201).json({ ok: true, closing: serialize(row) });
   })
 );
@@ -166,10 +205,38 @@ closingRouter.post(
     const c = await queryOne<any>(`SELECT * FROM "DailyClosing" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId]);
     if (!c) throw notFound("Closing not found");
     if (c.status !== "SUBMITTED") throw new Error("Only a submitted closing can be approved");
-    const updated = await queryOne(`UPDATE "DailyClosing" SET "status" = 'APPROVED', "approvedById" = $1 WHERE "id" = $2 RETURNING *`, [req.authUser.id, c.id]);
-    await audit({ orgId, actorId: req.authUser.id, action: "CLOSING_APPROVE", entityType: "CLOSING", entityId: c.id });
+
+    // Reconcile expected cash against the latest ledger before locking the date
+    const dateStr = String(c.businessDate).slice(0, 10);
+    let parsedSummary: { openingCashSource?: string } = {};
+    try {
+      parsedSummary = c.summaryJson ? JSON.parse(c.summaryJson) : {};
+    } catch {
+      parsedSummary = {};
+    }
+    const manualOpening = parsedSummary.openingCashSource === "MANUAL" ? Number(c.openingCashPaisa) : null;
+    const fresh = await computeClosingSummary(orgId, dateStr, manualOpening);
+    const actual = Number(c.actualCashPaisa);
+    const freshVariance = actual - fresh.expected;
+
+    const updated = await queryOne(
+      `UPDATE "DailyClosing"
+       SET "status" = 'APPROVED', "approvedById" = $1,
+           "openingCashPaisa" = $2, "expectedCashPaisa" = $3, "variancePaisa" = $4, "summaryJson" = $5
+       WHERE "id" = $6 RETURNING *`,
+      [req.authUser.id, fresh.openingCash, fresh.expected, freshVariance, JSON.stringify(fresh.summary), c.id]
+    );
+    await audit({
+      orgId,
+      actorId: req.authUser.id,
+      actorRole: req.authUser.role,
+      action: "CLOSING_APPROVE",
+      entityType: "CLOSING",
+      entityId: c.id,
+      newJson: { businessDate: dateStr, expectedCashPaisa: fresh.expected, actualCashPaisa: actual, variancePaisa: freshVariance },
+    });
     realtime.emitApprovalDecided({ orgId, kind: "CLOSING", entityId: c.id, status: "APPROVED", actorName: req.authUser.name });
-    realtime.emitClosingUpdated({ orgId, businessDate: String(c.businessDate).slice(0, 10), status: "APPROVED" });
+    realtime.emitClosingUpdated({ orgId, businessDate: dateStr, status: "APPROVED" });
     return res.json({ ok: true, closing: serialize(updated) });
   })
 );

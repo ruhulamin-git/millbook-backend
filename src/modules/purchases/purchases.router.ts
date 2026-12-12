@@ -22,6 +22,7 @@ export async function voidPurchaseTx(
   const p = await queryOne<any>(`SELECT * FROM "Purchase" WHERE "id" = $1 AND "organizationId" = $2`, [input.purchaseId, input.orgId], tx);
   if (!p) throw notFound("Purchase not found");
   if (p.status === "VOID") throw new Error("Purchase already voided");
+  await assertDateUnlocked(input.orgId, String(p.purchaseDate).slice(0, 10));
 
   const items = await query<any>(`SELECT * FROM "PurchaseItem" WHERE "purchaseId" = $1`, [p.id], tx);
   const purchaseMovements = await query<{ productId: string; unitCostPaisa: number; qtyBaseKg: number }>(

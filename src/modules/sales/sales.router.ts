@@ -24,20 +24,16 @@ export async function voidSaleTx(
   const sale = await queryOne<any>(`SELECT * FROM "Sale" WHERE "id" = $1 AND "organizationId" = $2`, [input.saleId, input.orgId], tx);
   if (!sale) throw notFound("Sale not found");
   if (sale.status === "VOID") throw new Error("Sale already voided");
+  await assertDateUnlocked(input.orgId, String(sale.invoiceDate).slice(0, 10));
 
   const items = await query<any>(`SELECT * FROM "SaleItem" WHERE "saleId" = $1`, [sale.id], tx);
   for (const it of items) {
-    const bal = await queryOne<{ qtyBaseKg: number; valuePaisa: number }>(
-      `SELECT "qtyBaseKg","valuePaisa" FROM "InventoryBalance" WHERE "organizationId" = $1 AND "productId" = $2`,
-      [input.orgId, it.productId],
-      tx
-    );
-    const avg = bal && Number(bal.qtyBaseKg) > 0 ? Math.round(Number(bal.valuePaisa) / Number(bal.qtyBaseKg)) : Number(it.unitCostPaisa);
+    const unitCost = Number(it.unitCostPaisa);
     await writeMovement(tx, {
       orgId: input.orgId,
       productId: it.productId,
       qtyBaseKg: Number(it.baseKg),
-      unitCostPaisa: avg,
+      unitCostPaisa: unitCost,
       type: "REVERSAL",
       referenceType: "SALE_VOID",
       referenceId: sale.id,

@@ -782,29 +782,36 @@ financeRouter.post(
       // Resolve ExpenseCategory for payroll so P&L and Expense Register stay 100% accurate
       let categoryId = body.categoryId ?? null;
       if (categoryId) {
-        const cat = await queryOne<{ id: string }>(
-          `SELECT "id" FROM "ExpenseCategory" WHERE "id" = $1 AND "organizationId" = $2`,
+        const cat = await queryOne<{ id: string; direction: string }>(
+          `SELECT "id", "direction" FROM "ExpenseCategory" WHERE "id" = $1 AND "organizationId" = $2`,
           [categoryId, orgId],
           tx
         );
         if (!cat) throw new Error("Selected expense category not found");
+        if (cat.direction === "INCOME") throw new Error("Salary must be posted to an EXPENSE category, not an INCOME category");
       } else {
         const defaultCat = await queryOne<{ id: string }>(
           `SELECT "id" FROM "ExpenseCategory"
            WHERE "organizationId" = $1 AND "direction" = 'EXPENSE'
-           ORDER BY
-             CASE
-               WHEN LOWER("name") LIKE '%salar%' THEN 0
-               WHEN LOWER("name") LIKE '%labor%' OR LOWER("name") LIKE '%labour%' THEN 1
-               WHEN "pnlGroup" = 'ADMIN' THEN 2
-               ELSE 3
-             END,
-             "createdAt" ASC
+             AND (LOWER("name") LIKE '%salar%' OR LOWER("name") LIKE '%payroll%' OR LOWER("name") LIKE '%labor%' OR LOWER("name") LIKE '%labour%')
+           ORDER BY CASE WHEN LOWER("name") LIKE '%salar%' THEN 0 WHEN LOWER("name") LIKE '%payroll%' THEN 1 ELSE 2 END, "createdAt" ASC
            LIMIT 1`,
           [orgId],
           tx
         );
-        categoryId = defaultCat?.id ?? null;
+        if (defaultCat?.id) {
+          categoryId = defaultCat.id;
+        } else {
+          const createdCat = await queryOne<{ id: string }>(
+            `INSERT INTO "ExpenseCategory" ("id","organizationId","name","code","pnlGroup","direction")
+             VALUES ($1,$2,'Staff Salaries','6110','ADMIN','EXPENSE')
+             ON CONFLICT ("organizationId","name") DO UPDATE SET "direction" = 'EXPENSE'
+             RETURNING "id"`,
+            [newId(), orgId],
+            tx
+          );
+          categoryId = createdCat?.id ?? null;
+        }
       }
 
       const monthText = `${MONTH_NAMES[body.periodMonth - 1]} ${body.periodYear}`;

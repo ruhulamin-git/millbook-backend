@@ -37,7 +37,7 @@ export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<P
   const startStr = formatLocalIsoDate(period.start);
   const endStr = formatLocalIsoDate(period.end);
 
-  const [sales, saleItems, returns, returnItems, purchases, expenses, batches, batchOutputs, products, invBefore, invThrough, taxSetting] =
+  const [sales, saleItems, returns, returnItems, purchases, expenses, batches, batchOutputs, products, invBefore, invOpeningInPeriod, invThrough, returnInCostRow, taxSetting] =
     await Promise.all([
       query<any>(
         `SELECT s.*, c."name" AS "customerName" FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId"
@@ -86,10 +86,24 @@ export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<P
          WHERE "organizationId" = $1 AND "moveDate"::date < $2::date GROUP BY "productId"`,
         [orgId, startStr]
       ),
+      // Opening stock entries logged inside the period belong to Opening Inventory (not negative COGS)
+      query<{ productId: string; sumCost: number }>(
+        `SELECT "productId", COALESCE(SUM("totalCostPaisa"),0) AS "sumCost" FROM "InventoryMovement"
+         WHERE "organizationId" = $1 AND "type" = 'OPENING'
+           AND "moveDate"::date >= $2::date AND "moveDate"::date <= $3::date
+         GROUP BY "productId"`,
+        [orgId, startStr, endStr]
+      ),
       query<{ productId: string; sumCost: number }>(
         `SELECT "productId", COALESCE(SUM("totalCostPaisa"),0) AS "sumCost" FROM "InventoryMovement"
          WHERE "organizationId" = $1 AND "moveDate"::date <= $2::date GROUP BY "productId"`,
         [orgId, endStr]
+      ),
+      queryOne<{ sumCost: number }>(
+        `SELECT COALESCE(SUM("totalCostPaisa"), 0) AS "sumCost" FROM "InventoryMovement"
+         WHERE "organizationId" = $1 AND "type" = 'RETURN_IN'
+           AND "moveDate"::date >= $2::date AND "moveDate"::date <= $3::date`,
+        [orgId, startStr, endStr]
       ),
       queryOne<{ value: string }>(`SELECT "value" FROM "AppSetting" WHERE "organizationId" = $1 AND "key" = 'TAX_RATE_PCT'`, [orgId]),
     ]);
@@ -97,7 +111,9 @@ export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<P
   const parsedTax = parseFloat(taxSetting?.value ?? "15");
   const taxRatePct = Number.isFinite(parsedTax) && parsedTax >= 0 ? parsedTax : 15;
   const beforeMap = new Map(invBefore.map((r) => [r.productId, Number(r.sumCost ?? 0)]));
+  const openingInPeriodMap = new Map(invOpeningInPeriod.map((r) => [r.productId, Number(r.sumCost ?? 0)]));
   const throughMap = new Map(invThrough.map((r) => [r.productId, Number(r.sumCost ?? 0)]));
+  const returnInCostPaisa = Math.max(0, Number(returnInCostRow?.sumCost ?? 0));
 
   const saleItemsBySale = new Map<string, any[]>();
   for (const it of saleItems) {
@@ -120,7 +136,7 @@ export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<P
 
   return {
     period,
-    transactionCogs: sales.reduce((a, s) => a + Number(s.cogsPaisa), 0),
+    transactionCogs: Math.max(0, sales.reduce((a, s) => a + Number(s.cogsPaisa), 0) - returnInCostPaisa),
     taxRatePct,
     sales: sales.map((s) => ({
       id: s.id,
@@ -184,7 +200,7 @@ export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<P
       productId: p.id,
       name: p.nameEn,
       type: p.type as PType,
-      openingValue: beforeMap.get(p.id) ?? 0,
+      openingValue: (beforeMap.get(p.id) ?? 0) + (openingInPeriodMap.get(p.id) ?? 0),
       closingValue: throughMap.get(p.id) ?? 0,
     })),
   };

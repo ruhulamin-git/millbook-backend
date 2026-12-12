@@ -1,36 +1,53 @@
 import { Router } from "express";
 import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { readInput } from "../../domain/api-input";
-import { canApproveCorrection, canMutate, canRequestCorrection, canViewAudit } from "../../domain/permissions";
+import { canApproveCorrection, canRequestCorrection, canViewAudit, PERMISSION_KEYS } from "../../domain/permissions";
 import { alertAckSchema, correctionDecisionSchema, correctionRequestSchema } from "../../domain/schemas";
 import { getDateFilter } from "../../domain/date-filter";
 import { audit, notifyOwner } from "../../lib/audit";
-import { asyncHandler, notFound } from "../../lib/errors";
+import { asyncHandler, conflict, notFound } from "../../lib/errors";
+import { assertDateUnlocked } from "../../lib/guards";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requirePermission } from "../../middleware/auth";
+import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 import { voidSaleTx } from "../sales/sales.router";
 import { voidPurchaseTx } from "../purchases/purchases.router";
 
-async function snapshotEntity(orgId: string, entityType: string, entityId: string): Promise<unknown> {
-  try {
-    if (entityType === "SALE") {
-      const sale = await queryOne(`SELECT * FROM "Sale" WHERE "id" = $1 AND "organizationId" = $2`, [entityId, orgId]);
-      if (!sale) return null;
-      const items = await query(`SELECT * FROM "SaleItem" WHERE "saleId" = $1`, [entityId]);
-      return serialize({ ...sale, items });
-    }
-    if (entityType === "PURCHASE") {
-      const p = await queryOne(`SELECT * FROM "Purchase" WHERE "id" = $1 AND "organizationId" = $2`, [entityId, orgId]);
-      if (!p) return null;
-      const items = await query(`SELECT * FROM "PurchaseItem" WHERE "purchaseId" = $1`, [entityId]);
-      return serialize({ ...p, items });
-    }
-    if (entityType === "PAYMENT") return serialize(await queryOne(`SELECT * FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [entityId, orgId]));
-    if (entityType === "EXPENSE") return serialize(await queryOne(`SELECT * FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [entityId, orgId]));
-  } catch {
-    return null;
+async function resolveAndSnapshotEntity(
+  orgId: string,
+  entityType: string,
+  rawId: string
+): Promise<{ id: string; snapshot: any; status?: string } | null> {
+  const key = rawId.trim();
+  if (!key) return null;
+  if (entityType === "SALE") {
+    const sale = await queryOne<any>(
+      `SELECT * FROM "Sale" WHERE "organizationId" = $1 AND ("id" = $2 OR LOWER("invoiceNo") = LOWER($2)) LIMIT 1`,
+      [orgId, key]
+    );
+    if (!sale) return null;
+    const items = await query(`SELECT * FROM "SaleItem" WHERE "saleId" = $1`, [sale.id]);
+    return { id: sale.id, status: sale.status, snapshot: serialize({ ...sale, items }) };
+  }
+  if (entityType === "PURCHASE") {
+    const p = await queryOne<any>(
+      `SELECT * FROM "Purchase" WHERE "organizationId" = $1 AND ("id" = $2 OR LOWER(COALESCE("refNumber", '')) = LOWER($2)) LIMIT 1`,
+      [orgId, key]
+    );
+    if (!p) return null;
+    const items = await query(`SELECT * FROM "PurchaseItem" WHERE "purchaseId" = $1`, [p.id]);
+    return { id: p.id, status: p.status, snapshot: serialize({ ...p, items }) };
+  }
+  if (entityType === "PAYMENT") {
+    const pay = await queryOne<any>(`SELECT * FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [key, orgId]);
+    if (!pay) return null;
+    return { id: pay.id, snapshot: serialize(pay) };
+  }
+  if (entityType === "EXPENSE") {
+    const exp = await queryOne<any>(`SELECT * FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [key, orgId]);
+    if (!exp) return null;
+    return { id: exp.id, snapshot: serialize(exp) };
   }
   return null;
 }
@@ -87,6 +104,8 @@ governanceRouter.get(
           ...c,
           createdAt: c.requestDate,
           reviewNotes: c.reviewerNotes,
+          currentData: c.currentJson ? (() => { try { return JSON.parse(c.currentJson); } catch { return null; } })() : null,
+          proposedData: c.proposedJson ? (() => { try { return JSON.parse(c.proposedJson); } catch { return null; } })() : null,
           requestedBy: { id: c.requestedById, name: c.reqName, email: c.reqEmail },
           reviewer: c.reviewerId ? { id: c.reviewerId, name: c.revName, email: c.revEmail } : null,
         })
@@ -107,13 +126,37 @@ governanceRouter.post(
   asyncHandler(async (req, res) => {
     const body = readInput(correctionRequestSchema, req.body);
     const orgId = req.authUser.orgId;
-    const current = await snapshotEntity(orgId, body.entityType, body.entityId);
+    const resolved = await resolveAndSnapshotEntity(orgId, body.entityType, body.entityId);
+    if (!resolved) {
+      throw notFound(`${body.entityType} record "${body.entityId}" not found in your organization`);
+    }
+    const proposed = (body.proposed ?? {}) as { action?: string };
+    if (proposed.action === "VOID" && resolved.status === "VOID") {
+      throw conflict("This document is already voided");
+    }
+    const dup = await queryOne<{ id: string }>(
+      `SELECT "id" FROM "CorrectionRequest"
+       WHERE "organizationId" = $1 AND "entityType" = $2 AND "entityId" = $3 AND "status" = 'PENDING' LIMIT 1`,
+      [orgId, body.entityType, resolved.id]
+    );
+    if (dup) {
+      throw conflict("A pending correction request already exists for this document");
+    }
+
     const created = await queryOne<any>(
       `INSERT INTO "CorrectionRequest" ("id","organizationId","entityType","entityId","requestedById","reason","currentJson","proposedJson","status")
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'PENDING') RETURNING *`,
-      [newId(), orgId, body.entityType, body.entityId, req.authUser.id, body.reason, JSON.stringify(current ?? {}), JSON.stringify(body.proposed ?? {})]
+      [newId(), orgId, body.entityType, resolved.id, req.authUser.id, body.reason, JSON.stringify(resolved.snapshot ?? {}), JSON.stringify(body.proposed ?? {})]
     );
-    await audit({ orgId, actorId: req.authUser.id, action: "CORRECTION_REQUEST", entityType: body.entityType, entityId: body.entityId, reason: body.reason });
+    await audit({
+      orgId,
+      actorId: req.authUser.id,
+      actorRole: req.authUser.role,
+      action: "CORRECTION_REQUEST",
+      entityType: body.entityType,
+      entityId: resolved.id,
+      reason: body.reason,
+    });
     await notifyOwner(orgId, "Correction request pending", `${body.entityType} — ${body.reason}`);
     realtime.emitApprovalPending({ orgId, kind: "CORRECTION", entityId: created.id, status: "PENDING", actorName: req.authUser.name, summary: body.reason });
     return res.status(201).json({ ok: true, correction: serialize(created) });
@@ -132,8 +175,48 @@ governanceRouter.post(
       if (existing.status !== "PENDING") throw new Error("Request already decided");
       if (body.approve) {
         const proposed = JSON.parse(existing.proposedJson || "{}") as { action?: string };
-        if (existing.entityType === "SALE" && proposed.action === "VOID") await voidSaleTx(tx, { orgId, saleId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
-        if (existing.entityType === "PURCHASE" && proposed.action === "VOID") await voidPurchaseTx(tx, { orgId, purchaseId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
+        if (proposed.action === "VOID") {
+          if (existing.entityType === "SALE") {
+            await voidSaleTx(tx, { orgId, saleId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
+          } else if (existing.entityType === "PURCHASE") {
+            await voidPurchaseTx(tx, { orgId, purchaseId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
+          } else if (existing.entityType === "PAYMENT") {
+            const pay = await queryOne<any>(`SELECT * FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [existing.entityId, orgId], tx);
+            if (!pay) throw notFound("Payment record no longer exists");
+            await assertDateUnlocked(orgId, String(pay.payDate).slice(0, 10));
+            const allocs = await query<{ id: string; saleId: string | null; purchaseId: string | null; amountPaisa: number }>(
+              `SELECT "id","saleId","purchaseId","amountPaisa" FROM "PaymentAllocation" WHERE "paymentId" = $1`,
+              [pay.id],
+              tx
+            );
+            for (const al of allocs) {
+              const amt = Number(al.amountPaisa);
+              if (al.saleId) {
+                await query(
+                  `UPDATE "Sale" SET "paidPaisa" = GREATEST(0, "paidPaisa" - $1), "duePaisa" = "totalPaisa" - GREATEST(0, "paidPaisa" - $1) WHERE "id" = $2 AND "organizationId" = $3`,
+                  [amt, al.saleId, orgId],
+                  tx
+                );
+              } else if (al.purchaseId) {
+                await query(
+                  `UPDATE "Purchase" SET "paidPaisa" = GREATEST(0, "paidPaisa" - $1), "duePaisa" = "totalPaisa" - GREATEST(0, "paidPaisa" - $1) WHERE "id" = $2 AND "organizationId" = $3`,
+                  [amt, al.purchaseId, orgId],
+                  tx
+                );
+              }
+            }
+            await query(`DELETE FROM "PaymentAllocation" WHERE "paymentId" = $1`, [pay.id], tx);
+            await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'PAYMENT' AND "referenceId" = $2`, [orgId, pay.id], tx);
+            await query(`DELETE FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [pay.id, orgId], tx);
+          } else if (existing.entityType === "EXPENSE") {
+            const exp = await queryOne<any>(`SELECT * FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [existing.entityId, orgId], tx);
+            if (!exp) throw notFound("Expense record no longer exists");
+            await assertDateUnlocked(orgId, String(exp.expenseDate).slice(0, 10));
+            await query(`DELETE FROM "SalaryPayment" WHERE "organizationId" = $1 AND "expenseId" = $2`, [orgId, exp.id], tx);
+            await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'EXPENSE' AND "referenceId" = $2`, [orgId, exp.id], tx);
+            await query(`DELETE FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [exp.id, orgId], tx);
+          }
+        }
       }
       return queryOne<any>(
         `UPDATE "CorrectionRequest" SET "status" = $1::"CorrectionStatus", "reviewerId" = $2, "reviewedAt" = CURRENT_TIMESTAMP, "reviewerNotes" = $3 WHERE "id" = $4 RETURNING *`,
@@ -141,8 +224,19 @@ governanceRouter.post(
         tx
       );
     });
-    await audit({ orgId, actorId: req.authUser.id, action: body.approve ? "CORRECTION_APPROVE" : "CORRECTION_REJECT", entityType: "CORRECTION", entityId: updated.id });
+    await audit({
+      orgId,
+      actorId: req.authUser.id,
+      actorRole: req.authUser.role,
+      action: body.approve ? "CORRECTION_APPROVE" : "CORRECTION_REJECT",
+      entityType: "CORRECTION",
+      entityId: updated.id,
+      reason: body.notes ?? updated.reason,
+    });
     realtime.emitApprovalDecided({ orgId, kind: "CORRECTION", entityId: updated.id, status: body.approve ? "APPROVED" : "REJECTED", actorName: req.authUser.name });
+    if (body.approve) {
+      realtime.emitDashboardUpdated({ orgId, entityType: updated.entityType, entityId: updated.entityId, action: "voided" });
+    }
     return res.json({ ok: true, correction: serialize(updated) });
   })
 );
@@ -198,17 +292,26 @@ governanceRouter.get(
 
 governanceRouter.post(
   "/alerts/:id/ack",
-  requirePermission(canMutate),
+  requirePermissionKey(PERMISSION_KEYS.ALERT_ACK),
   asyncHandler(async (req, res) => {
     const body = readInput(alertAckSchema, req.body ?? {});
     const orgId = req.authUser.orgId;
     const alert = await queryOne<{ id: string }>(`SELECT "id" FROM "Alert" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId]);
     if (!alert) throw notFound("Alert not found");
+    const nextStatus = body.status ?? "ACKNOWLEDGED";
     const updated = await queryOne(
-      `UPDATE "Alert" SET "status" = 'ACKNOWLEDGED', "acknowledgedById" = $1, "acknowledgedAt" = CURRENT_TIMESTAMP, "resolution" = $2 WHERE "id" = $3 RETURNING *`,
-      [req.authUser.id, body.resolution ?? null, alert.id]
+      `UPDATE "Alert" SET "status" = $1::"AlertStatus", "acknowledgedById" = $2, "acknowledgedAt" = CURRENT_TIMESTAMP, "resolution" = COALESCE($3, "resolution") WHERE "id" = $4 RETURNING *`,
+      [nextStatus, req.authUser.id, body.resolution ?? null, alert.id]
     );
-    await audit({ orgId, actorId: req.authUser.id, action: "ALERT_ACK", entityType: "ALERT", entityId: alert.id });
+    await audit({
+      orgId,
+      actorId: req.authUser.id,
+      actorRole: req.authUser.role,
+      action: nextStatus === "RESOLVED" ? "ALERT_RESOLVE" : "ALERT_ACK",
+      entityType: "ALERT",
+      entityId: alert.id,
+      reason: body.resolution,
+    });
     realtime.emitAlertAcknowledged(orgId, alert.id);
     return res.json({ ok: true, alert: serialize(updated) });
   })
@@ -246,8 +349,8 @@ governanceRouter.get(
     const params: unknown[] = [req.authUser.orgId];
     if (q.action && q.action !== "ALL") { params.push(q.action); conds.push(`l."action" = $${params.length}`); }
     if (q.entityType && q.entityType !== "ALL") { params.push(q.entityType); conds.push(`l."entityType" = $${params.length}`); }
-    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString()); conds.push(`l."createdAt" >= $${params.length}::timestamptz`); }
-    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString()); conds.push(`l."createdAt" <= $${params.length}::timestamptz`); }
+    if (dateFilter?.gte) { params.push(dateFilter.gte.toISOString().slice(0, 10)); conds.push(`(l."createdAt")::date >= $${params.length}::date`); }
+    if (dateFilter?.lte) { params.push(dateFilter.lte.toISOString().slice(0, 10)); conds.push(`(l."createdAt")::date <= $${params.length}::date`); }
     if (q.search?.trim()) {
       params.push(`%${q.search.trim()}%`);
       const s = `$${params.length}`;
