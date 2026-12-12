@@ -8,13 +8,12 @@ import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf
 function pdfSafe(input: unknown): string {
   const s = String(input ?? "")
     .replace(/৳/g, "BDT ")
-    .replace(/[—–]/g, "-")
+    .replace(/[—–−]/g, "-")
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
     .replace(/·/g, "|")
     .replace(/\s+/g, " ")
     .trim();
-  // Keep printable ASCII + Latin-1 range supported by WinAnsi
   return s.replace(/[^\x20-\x7E\xA0-\xFF]/g, "");
 }
 
@@ -26,14 +25,11 @@ function fmtMoney(paisa: number, decimals = 2): string {
   })}`;
 }
 
-const TEAL = rgb(15 / 255, 149 / 255, 141 / 255); // #0F958D
-const DARK = rgb(16 / 255, 24 / 255, 40 / 255); // #101828
-const MUTED = rgb(102 / 255, 112 / 255, 133 / 255); // #667085
-const BORDER = rgb(223 / 255, 228 / 255, 236 / 255); // #DFE4EC
-const LIGHT_BG = rgb(246 / 255, 247 / 255, 249 / 255); // #F6F7F9
-const TEAL_TINT = rgb(238 / 255, 251 / 255, 249 / 255); // #EEFBF9
-const ROSE = rgb(217 / 255, 45 / 255, 32 / 255); // #D92D20
-const WHITE = rgb(1, 1, 1);
+// Pure monochrome grayscale palette — zero color, ultra-light hairlines
+const BLACK = rgb(0, 0, 0);
+const DARK = rgb(0.18, 0.18, 0.18);
+const MUTED = rgb(0.45, 0.45, 0.45);
+const BORDER = rgb(0.82, 0.82, 0.82);
 
 function drawRight(
   page: PDFPage,
@@ -42,9 +38,15 @@ function drawRight(
   y: number,
   size: number,
   font: PDFFont,
-  color = DARK
+  color = DARK,
+  maxWidth?: number
 ) {
-  const safe = pdfSafe(text);
+  let safe = pdfSafe(text);
+  if (maxWidth && maxWidth > 0) {
+    while (safe.length > 1 && font.widthOfTextAtSize(safe, size) > maxWidth) {
+      safe = safe.slice(0, -1);
+    }
+  }
   const w = font.widthOfTextAtSize(safe, size);
   page.drawText(safe, { x: rightX - w, y, size, font, color });
 }
@@ -96,7 +98,7 @@ export interface InvoicePdfInput {
 
 export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<Buffer> {
   const pdf = await PDFDocument.create();
-  const page = pdf.addPage([595.28, 841.89]); // A4 portrait
+  let page = pdf.addPage([595.28, 841.89]); // A4 portrait
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
 
@@ -105,146 +107,153 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
   const rightX = pageW - margin;
   const contentW = rightX - margin;
 
-  // Top brand accent strip
-  page.drawRectangle({ x: 0, y: 835, width: pageW, height: 7, color: TEAL });
-
-  // Organization Header (left) & Document Badge (right)
-  let y = 798;
+  // Simple Monochrome Header
+  let y = 795;
   page.drawText(pdfSafe(input.org.name || "MillBooks Flour Mill"), {
     x: margin,
     y,
-    size: 18,
+    size: 16,
     font: bold,
-    color: DARK,
+    color: BLACK,
   });
-  drawRight(page, "SALES INVOICE", rightX, y + 2, 14, bold, TEAL);
+  drawRight(page, "SALES INVOICE", rightX, y + 1, 13, bold, BLACK);
 
-  y -= 16;
+  y -= 15;
   if (input.org.address) {
-    drawClipped(page, input.org.address, margin, y, 310, 9.5, font, MUTED);
+    drawClipped(page, input.org.address, margin, y, 310, 9, font, MUTED);
   }
-  drawRight(page, `Invoice #: ${input.sale.invoiceNo}`, rightX, y, 10.5, bold, DARK);
+  drawRight(page, `Invoice #: ${input.sale.invoiceNo}`, rightX, y, 10, bold, BLACK);
 
   y -= 13;
   if (input.org.phone) {
-    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 310, 9.5, font, MUTED);
+    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 310, 9, font, MUTED);
   }
-  drawRight(page, `Date: ${String(input.sale.invoiceDate).slice(0, 10)}`, rightX, y, 9.5, font, MUTED);
+  drawRight(page, `Date: ${String(input.sale.invoiceDate).slice(0, 10)}`, rightX, y, 9, font, MUTED);
 
   y -= 13;
-  drawRight(
-    page,
-    `Status: ${input.sale.status}`,
-    rightX,
-    y,
-    9.5,
-    bold,
-    input.sale.status === "VOID" ? ROSE : TEAL
-  );
+  drawRight(page, `Status: ${input.sale.status}`, rightX, y, 9, bold, DARK);
 
-  // Horizontal divider
-  y -= 14;
-  page.drawLine({ start: { x: margin, y }, end: { x: rightX, y }, thickness: 1, color: BORDER });
+  y -= 12;
+  page.drawLine({ start: { x: margin, y }, end: { x: rightX, y }, thickness: 0.4, color: BORDER });
 
-  // Bill To Box
-  y -= 18;
-  page.drawRectangle({ x: margin, y: y - 46, width: contentW, height: 54, color: LIGHT_BG, borderColor: BORDER, borderWidth: 0.75 });
-  page.drawText("BILL TO", { x: margin + 12, y: y - 4, size: 8, font: bold, color: TEAL });
-  drawClipped(page, input.sale.customerName, margin + 12, y - 19, 320, 11.5, bold, DARK);
-  const custMeta = [input.sale.customerPhone ? `Phone: ${input.sale.customerPhone}` : "", input.sale.customerAddress || ""]
+  // Bill To (simple bordered box, pure white background)
+  y -= 16;
+  page.drawRectangle({
+    x: margin,
+    y: y - 44,
+    width: contentW,
+    height: 52,
+    borderColor: BORDER,
+    borderWidth: 0.4,
+  });
+  page.drawText("BILL TO", { x: margin + 10, y: y - 4, size: 8, font: bold, color: MUTED });
+  drawClipped(page, input.sale.customerName, margin + 10, y - 19, 340, 11, bold, BLACK);
+  const custMeta = [
+    input.sale.customerPhone ? `Phone: ${input.sale.customerPhone}` : "",
+    input.sale.customerAddress || "",
+  ]
     .filter(Boolean)
     .join("  |  ");
   if (custMeta) {
-    drawClipped(page, custMeta, margin + 12, y - 34, contentW - 24, 9, font, MUTED);
+    drawClipped(page, custMeta, margin + 10, y - 34, contentW - 20, 9, font, MUTED);
   }
 
-  // Items Table Header
-  y -= 70;
+  // Items Table (generous widths + clipped cells — zero overlap)
   const colProduct = margin + 8;
-  const colQtyRight = margin + 275;
-  const colWeightRight = margin + 350;
-  const colRateRight = margin + 425;
-  const colAmountRight = rightX - 8;
+  const colQtyRight = margin + 245;
+  const colWeightRight = margin + 318;
+  const colRateRight = margin + 410;
+  const colAmountRight = rightX - 4;
 
-  page.drawRectangle({ x: margin, y: y - 6, width: contentW, height: 22, color: TEAL });
-  page.drawText("#", { x: margin + 8, y: y + 1, size: 9, font: bold, color: WHITE });
-  page.drawText("Product", { x: colProduct + 18, y: y + 1, size: 9, font: bold, color: WHITE });
-  drawRight(page, "Qty", colQtyRight, y + 1, 9, bold, WHITE);
-  drawRight(page, "Weight (kg)", colWeightRight, y + 1, 9, bold, WHITE);
-  drawRight(page, "Rate / kg", colRateRight, y + 1, 9, bold, WHITE);
-  drawRight(page, "Amount", colAmountRight, y + 1, 9, bold, WHITE);
+  const drawTableHeader = (p: PDFPage, headerY: number) => {
+    p.drawText("#", { x: margin + 4, y: headerY + 2, size: 8.5, font: bold, color: BLACK });
+    p.drawText("Product", { x: colProduct + 16, y: headerY + 2, size: 8.5, font: bold, color: BLACK });
+    drawRight(p, "Qty", colQtyRight, headerY + 2, 8.5, bold, BLACK, 60);
+    drawRight(p, "Weight (kg)", colWeightRight, headerY + 2, 8.5, bold, BLACK, 66);
+    drawRight(p, "Rate / kg", colRateRight, headerY + 2, 8.5, bold, BLACK, 84);
+    drawRight(p, "Amount", colAmountRight, headerY + 2, 8.5, bold, BLACK, 95);
+    p.drawLine({ start: { x: margin, y: headerY - 5 }, end: { x: rightX, y: headerY - 5 }, thickness: 0.45, color: BORDER });
+  };
 
-  y -= 24;
+  y -= 66;
+  drawTableHeader(page, y);
+  y -= 20;
+
   for (let i = 0; i < input.items.length; i++) {
-    if (y < 210) break;
-    const it = input.items[i];
-    if (i % 2 === 1) {
-      page.drawRectangle({ x: margin, y: y - 6, width: contentW, height: 21, color: LIGHT_BG });
+    if (y < 140) {
+      page = pdf.addPage([595.28, 841.89]);
+      y = 780;
+      drawTableHeader(page, y);
+      y -= 20;
     }
-    page.drawText(String(i + 1), { x: margin + 8, y: y + 1, size: 9.5, font, color: MUTED });
+    const it = input.items[i];
+    page.drawText(String(i + 1), { x: margin + 4, y: y + 1, size: 8.5, font, color: MUTED });
     const label = it.code ? `${it.nameEn} (${it.code})` : it.nameEn;
-    drawClipped(page, label, colProduct + 18, y + 1, 185, 9.5, bold, DARK);
-    drawRight(page, `${Number(it.qty)} ${it.unitCode}`, colQtyRight, y + 1, 9.5, font, DARK);
-    drawRight(page, `${Number(it.baseKg).toFixed(2)}`, colWeightRight, y + 1, 9.5, font, MUTED);
-    drawRight(page, fmtMoney(it.ratePerKgPaisa, 2), colRateRight, y + 1, 9.5, font, DARK);
-    drawRight(page, fmtMoney(it.lineTotalPaisa, 2), colAmountRight, y + 1, 9.5, bold, DARK);
+    drawClipped(page, label, colProduct + 16, y + 1, 155, 8.5, font, BLACK);
+    drawRight(page, `${Number(it.qty)} ${it.unitCode}`, colQtyRight, y + 1, 8.5, font, DARK, 60);
+    drawRight(page, `${Number(it.baseKg).toFixed(2)}`, colWeightRight, y + 1, 8.5, font, MUTED, 66);
+    drawRight(page, fmtMoney(it.ratePerKgPaisa, 2), colRateRight, y + 1, 8.5, font, DARK, 84);
+    drawRight(page, fmtMoney(it.lineTotalPaisa, 2), colAmountRight, y + 1, 8.5, bold, BLACK, 95);
 
-    page.drawLine({
-      start: { x: margin, y: y - 6 },
-      end: { x: rightX, y: y - 6 },
-      thickness: 0.5,
-      color: BORDER,
-    });
-    y -= 21;
+    if (i < input.items.length - 1) {
+      page.drawLine({
+        start: { x: margin, y: y - 6 },
+        end: { x: rightX, y: y - 6 },
+        thickness: 0.35,
+        color: BORDER,
+      });
+    }
+    y -= 20;
   }
 
-  // Totals Summary Box (right aligned)
+  if (y < 210) {
+    page = pdf.addPage([595.28, 841.89]);
+    y = 780;
+  }
+
+  // Totals Summary (right aligned, light hairline rules)
   y -= 14;
   const sumW = 225;
   const sumX = rightX - sumW;
 
-  const drawSumRow = (label: string, val: string, opts?: { bold?: boolean; color?: ReturnType<typeof rgb>; bg?: ReturnType<typeof rgb> }) => {
-    if (opts?.bg) {
-      page.drawRectangle({ x: sumX - 6, y: y - 5, width: sumW + 6, height: 20, color: opts.bg });
+  const drawSumRow = (label: string, val: string, opts?: { bold?: boolean; topRule?: boolean }) => {
+    if (opts?.topRule) {
+      page.drawLine({ start: { x: sumX, y: y + 14 }, end: { x: rightX, y: y + 14 }, thickness: 0.45, color: BORDER });
     }
     page.drawText(pdfSafe(label), {
       x: sumX,
       y: y + 1,
-      size: opts?.bold ? 10.5 : 9.5,
+      size: opts?.bold ? 9.5 : 9,
       font: opts?.bold ? bold : font,
-      color: opts?.color ?? MUTED,
+      color: opts?.bold ? BLACK : MUTED,
     });
-    drawRight(page, val, rightX - 6, y + 1, opts?.bold ? 10.5 : 9.5, opts?.bold ? bold : font, opts?.color ?? DARK);
-    y -= 20;
+    drawRight(page, val, rightX, y + 1, opts?.bold ? 9.5 : 9, opts?.bold ? bold : font, BLACK, 125);
+    y -= 18;
   };
 
   drawSumRow("Subtotal", fmtMoney(input.sale.subtotalPaisa));
   if (Number(input.sale.discountPaisa) > 0) {
     drawSumRow("Discount", `- ${fmtMoney(input.sale.discountPaisa)}`);
   }
-  drawSumRow("Net Total", fmtMoney(input.sale.totalPaisa), { bold: true, color: DARK, bg: LIGHT_BG });
-  drawSumRow("Paid", fmtMoney(input.sale.paidPaisa), { bold: true, color: TEAL });
-  drawSumRow("Balance Due", fmtMoney(input.sale.duePaisa), {
-    bold: true,
-    color: Number(input.sale.duePaisa) > 0 ? ROSE : DARK,
-    bg: TEAL_TINT,
-  });
+  drawSumRow("Net Total", fmtMoney(input.sale.totalPaisa), { bold: true, topRule: true });
+  drawSumRow("Paid", fmtMoney(input.sale.paidPaisa));
+  drawSumRow("Balance Due", fmtMoney(input.sale.duePaisa), { bold: true, topRule: true });
 
   if (input.sale.notes) {
     y -= 10;
-    page.drawText("Notes:", { x: margin, y, size: 9, font: bold, color: DARK });
+    page.drawText("Notes:", { x: margin, y, size: 9, font: bold, color: BLACK });
     drawClipped(page, input.sale.notes, margin + 36, y, contentW - 36, 9, font, MUTED);
   }
 
-  // Signature Footer
+  // Signature & Footer
   const sigY = 82;
-  page.drawLine({ start: { x: margin, y: sigY }, end: { x: margin + 150, y: sigY }, thickness: 0.75, color: MUTED });
+  page.drawLine({ start: { x: margin, y: sigY }, end: { x: margin + 150, y: sigY }, thickness: 0.5, color: MUTED });
   page.drawText("Customer Signature", { x: margin + 28, y: sigY - 13, size: 8.5, font, color: MUTED });
 
-  page.drawLine({ start: { x: rightX - 150, y: sigY }, end: { x: rightX, y: sigY }, thickness: 0.75, color: MUTED });
+  page.drawLine({ start: { x: rightX - 150, y: sigY }, end: { x: rightX, y: sigY }, thickness: 0.5, color: MUTED });
   page.drawText("Authorized Signature", { x: rightX - 120, y: sigY - 13, size: 8.5, font, color: MUTED });
 
-  page.drawLine({ start: { x: margin, y: 46 }, end: { x: rightX, y: 46 }, thickness: 0.5, color: BORDER });
+  page.drawLine({ start: { x: margin, y: 46 }, end: { x: rightX, y: 46 }, thickness: 0.35, color: BORDER });
   page.drawText(
     pdfSafe(`Generated by MillBooks ERP  |  ${input.org.name || "MillBooks"}`),
     { x: margin, y: 32, size: 8, font, color: MUTED }
@@ -285,36 +294,34 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
   const docTitle = isReceipt ? "MONEY RECEIPT" : "PAYMENT VOUCHER";
   const voucherNo = `VCH-${input.payment.id.slice(0, 8).toUpperCase()}`;
 
-  // Top brand accent strip
-  page.drawRectangle({ x: 0, y: 835, width: pageW, height: 7, color: TEAL });
-
+  // Simple Monochrome Header
   let y = 795;
   page.drawText(pdfSafe(input.org.name || "MillBooks Flour Mill"), {
     x: margin,
     y,
-    size: 18,
+    size: 16,
     font: bold,
-    color: DARK,
+    color: BLACK,
   });
-  drawRight(page, docTitle, rightX, y + 2, 14, bold, TEAL);
+  drawRight(page, docTitle, rightX, y + 1, 13, bold, BLACK);
 
-  y -= 16;
+  y -= 15;
   if (input.org.address) {
-    drawClipped(page, input.org.address, margin, y, 300, 9.5, font, MUTED);
+    drawClipped(page, input.org.address, margin, y, 300, 9, font, MUTED);
   }
-  drawRight(page, `Voucher #: ${voucherNo}`, rightX, y, 10, bold, DARK);
+  drawRight(page, `Voucher #: ${voucherNo}`, rightX, y, 10, bold, BLACK);
 
   y -= 13;
   if (input.org.phone) {
-    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 300, 9.5, font, MUTED);
+    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 300, 9, font, MUTED);
   }
-  drawRight(page, `Date: ${String(input.payment.payDate).slice(0, 10)}`, rightX, y, 9.5, font, MUTED);
+  drawRight(page, `Date: ${String(input.payment.payDate).slice(0, 10)}`, rightX, y, 9, font, MUTED);
 
-  y -= 16;
-  page.drawLine({ start: { x: margin, y }, end: { x: rightX, y }, thickness: 1, color: BORDER });
+  y -= 14;
+  page.drawLine({ start: { x: margin, y }, end: { x: rightX, y }, thickness: 0.4, color: BORDER });
 
-  // Details Card
-  y -= 22;
+  // Details Table (pure white background, light hairlines)
+  y -= 20;
   const rows: Array<[string, string]> = [
     [isReceipt ? "Received From" : "Paid To", input.payment.partyCode ? `${input.payment.partyName} (${input.payment.partyCode})` : input.payment.partyName],
     ...(input.payment.partyPhone ? [["Party Phone", input.payment.partyPhone] as [string, string]] : []),
@@ -327,38 +334,36 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
 
   for (let i = 0; i < rows.length; i++) {
     const [label, val] = rows[i];
-    if (i % 2 === 0) {
-      page.drawRectangle({ x: margin, y: y - 7, width: contentW, height: 24, color: LIGHT_BG });
+    page.drawText(pdfSafe(label), { x: margin + 6, y: y + 1, size: 9, font, color: MUTED });
+    drawRight(page, val, rightX - 6, y + 1, 9, bold, BLACK, contentW * 0.6);
+    if (i < rows.length - 1) {
+      page.drawLine({ start: { x: margin, y: y - 7 }, end: { x: rightX, y: y - 7 }, thickness: 0.35, color: BORDER });
     }
-    page.drawText(pdfSafe(label), { x: margin + 12, y: y + 1, size: 10, font, color: MUTED });
-    drawRight(page, val, rightX - 12, y + 1, 10, bold, DARK);
-    page.drawLine({ start: { x: margin, y: y - 7 }, end: { x: rightX, y: y - 7 }, thickness: 0.5, color: BORDER });
-    y -= 24;
+    y -= 22;
   }
 
-  // Highlighted Amount Box
+  // Plain Bordered Amount Box (zero fill, light hairline border)
   y -= 14;
   page.drawRectangle({
     x: margin,
-    y: y - 16,
+    y: y - 14,
     width: contentW,
-    height: 44,
-    color: TEAL_TINT,
-    borderColor: TEAL,
-    borderWidth: 1,
+    height: 38,
+    borderColor: BORDER,
+    borderWidth: 0.5,
   });
   page.drawText(isReceipt ? "TOTAL AMOUNT RECEIVED" : "TOTAL AMOUNT PAID", {
-    x: margin + 14,
-    y: y + 2,
-    size: 10.5,
+    x: margin + 12,
+    y: y + 1,
+    size: 9.5,
     font: bold,
-    color: DARK,
+    color: BLACK,
   });
-  drawRight(page, fmtMoney(input.payment.amountPaisa, 2), rightX - 14, y, 16, bold, TEAL);
+  drawRight(page, fmtMoney(input.payment.amountPaisa, 2), rightX - 12, y - 1, 13.5, bold, BLACK, 165);
 
   // Signatures
-  const sigY = y - 100;
-  page.drawLine({ start: { x: margin, y: sigY }, end: { x: margin + 150, y: sigY }, thickness: 0.75, color: MUTED });
+  const sigY = Math.max(100, y - 96);
+  page.drawLine({ start: { x: margin, y: sigY }, end: { x: margin + 150, y: sigY }, thickness: 0.5, color: MUTED });
   page.drawText(isReceipt ? "Payer Signature" : "Receiver Signature", {
     x: margin + 32,
     y: sigY - 13,
@@ -367,10 +372,10 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
     color: MUTED,
   });
 
-  page.drawLine({ start: { x: rightX - 150, y: sigY }, end: { x: rightX, y: sigY }, thickness: 0.75, color: MUTED });
+  page.drawLine({ start: { x: rightX - 150, y: sigY }, end: { x: rightX, y: sigY }, thickness: 0.5, color: MUTED });
   page.drawText("Authorized Signature", { x: rightX - 120, y: sigY - 13, size: 8.5, font, color: MUTED });
 
-  page.drawLine({ start: { x: margin, y: 46 }, end: { x: rightX, y: 46 }, thickness: 0.5, color: BORDER });
+  page.drawLine({ start: { x: margin, y: 46 }, end: { x: rightX, y: 46 }, thickness: 0.35, color: BORDER });
   page.drawText(
     pdfSafe(`Generated by MillBooks ERP  |  ${input.org.name || "MillBooks"}`),
     { x: margin, y: 32, size: 8, font, color: MUTED }
@@ -378,4 +383,3 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
 
   return Buffer.from(await pdf.save());
 }
-

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { readInput, stockAdjustmentInput, stockOpeningInput } from "../../domain/api-input";
-import { canAdjustStock, canApproveStockTake, canManageOpeningStock, canMutate } from "../../domain/permissions";
+import { canAdjustStock, canApproveStockTake, canManageOpeningStock, canMutate, PERMISSION_KEYS } from "../../domain/permissions";
 import { stockTakeSchema } from "../../domain/schemas";
 import { buildLedger, checkConsistency, stockStatus, sumMovements, toBags, type MovementKind } from "../../domain/stock";
 import { toBaseKg } from "../../domain/units";
@@ -12,7 +12,7 @@ import { getDateFilter } from "../../domain/date-filter";
 import { writeMovement } from "../../lib/inventory";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requireOwner, requirePermission } from "../../middleware/auth";
+import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 async function getNegativePolicy(orgId: string): Promise<"BLOCK" | "WARN" | "ALLOW"> {
@@ -452,7 +452,7 @@ inventoryRouter.post(
 
 inventoryRouter.delete(
   "/stocktakes/:id",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.STOCKTAKE_DELETE),
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     const orgId = req.authUser.orgId;

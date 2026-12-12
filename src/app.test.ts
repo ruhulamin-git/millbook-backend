@@ -68,6 +68,34 @@ describe("MillBooks Standalone Express Backend", () => {
     expect(resetRes.status).toBe(403);
   });
 
+  it("enforces DELETE confirmation text and Admin password on DELETE endpoints", async () => {
+    const ownerToken = signAccessToken({
+      sub: "u-owner",
+      orgId: "org-1",
+      role: "OWNER",
+      name: "Owner",
+      email: "owner@millbooks.local",
+    });
+
+    const missingConfirm = await request(app)
+      .delete("/api/v1/expenses/exp-1")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(missingConfirm.status).toBe(400);
+
+    const missingPw = await request(app)
+      .delete("/api/v1/expenses/exp-1")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("X-Confirm-Delete", "DELETE");
+    expect(missingPw.status).toBe(400);
+
+    const wrongPw = await request(app)
+      .delete("/api/v1/expenses/exp-1")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("X-Confirm-Delete", "DELETE")
+      .set("X-Admin-Password", "wrong-password");
+    expect(wrongPw.status).toBe(403);
+  });
+
   it("signs and verifies JWT tokens + validates guards & serialization", () => {
     const access = signAccessToken({ sub: "u1", orgId: "o1", role: "OWNER", name: "Owner", email: "o@local" });
     expect(verifyAccessToken(access)?.role).toBe("OWNER");

@@ -5,6 +5,7 @@ import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import { env } from "./config/env";
 import { errorMiddleware } from "./lib/errors";
+import { requireDeleteAuth } from "./middleware/auth";
 import { authRouter } from "./modules/auth/auth.router";
 import { organizationRouter } from "./modules/organization/organization.router";
 import { rolesRouter } from "./modules/roles/roles.router";
@@ -58,7 +59,27 @@ export function createApp() {
     });
   });
 
+  const CONFIDENTIAL_DELETE_PREFIXES = [
+    "/accounts/",
+    "/transfers/",
+    "/reconciliations/",
+    "/payments/",
+    "/expenses/",
+    "/salaries/",
+    "/investors/",
+    "/production/",
+    "/sales/returns/",
+    "/stocktakes/",
+    "/closings/",
+  ];
+
   const v1 = express.Router();
+  v1.use((req, res, next) => {
+    if (req.method === "DELETE" && CONFIDENTIAL_DELETE_PREFIXES.some((prefix) => req.path.startsWith(prefix))) {
+      return requireDeleteAuth(req, res, next);
+    }
+    return next();
+  });
   v1.use("/auth", authRouter);
   v1.use("/roles", rolesRouter);
   v1.use(organizationRouter);

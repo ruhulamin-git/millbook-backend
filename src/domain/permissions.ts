@@ -45,24 +45,30 @@ export const PERMISSION_KEYS = {
 
   PRODUCTION_VIEW: "production:view",
   PRODUCTION_CREATE: "production:create",
+  PRODUCTION_DELETE: "production:delete",
 
   SALE_VIEW: "sale:view",
   SALE_CREATE: "sale:create",
   SALE_VOID: "sale:void",
   SALE_RETURN: "sale:return",
+  SALE_RETURN_DELETE: "sale:return_delete",
 
   STOCK_VIEW: "stock:view",
   STOCK_ADJUST: "stock:adjust",
   STOCKTAKE_VIEW: "stocktake:view",
   STOCKTAKE_CREATE: "stocktake:create",
   STOCKTAKE_APPROVE: "stocktake:approve",
+  STOCKTAKE_DELETE: "stocktake:delete",
 
   // Accounts & Finance
   PAYMENT_VIEW: "payment:view",
   PAYMENT_CREATE: "payment:create",
+  PAYMENT_EDIT: "payment:edit",
+  PAYMENT_DELETE: "payment:delete",
 
   EXPENSE_VIEW: "expense:view",
   EXPENSE_CREATE: "expense:create",
+  EXPENSE_EDIT: "expense:edit",
   EXPENSE_DELETE: "expense:delete",
   SALARY_MANAGE: "salary:manage",
 
@@ -78,6 +84,7 @@ export const PERMISSION_KEYS = {
   CLOSING_VIEW: "closing:view",
   CLOSING_SUBMIT: "closing:submit",
   CLOSING_APPROVE: "closing:approve",
+  CLOSING_DELETE: "closing:delete",
 
   CORRECTION_VIEW: "correction:view",
   CORRECTION_CREATE: "correction:create",

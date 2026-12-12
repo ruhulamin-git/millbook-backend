@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { closingInput, readInput } from "../../domain/api-input";
-import { canApproveClosing, canCreatePayment } from "../../domain/permissions";
+import { canApproveClosing, canCreatePayment, PERMISSION_KEYS } from "../../domain/permissions";
 import { reasonOptionalSchema, voidDocumentSchema } from "../../domain/schemas";
 import { audit, notifyOwner } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
@@ -9,7 +9,7 @@ import { getDateFilter } from "../../domain/date-filter";
 import { businessDate, nonnegativePaisa } from "../../lib/guards";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requirePermission } from "../../middleware/auth";
+import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 async function computeClosingSummary(orgId: string, dateStr: string, manualOpening: number | null) {
@@ -223,7 +223,7 @@ closingRouter.post(
 
 closingRouter.delete(
   "/:id",
-  requirePermission(canApproveClosing, "Owner only"),
+  requirePermissionKey(PERMISSION_KEYS.CLOSING_DELETE),
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     const orgId = req.authUser.orgId;

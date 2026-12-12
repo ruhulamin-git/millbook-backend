@@ -622,12 +622,37 @@ runInTransaction('MillBooks Migration', async (client) => {
       "organizationId" TEXT NOT NULL REFERENCES "Organization"("id") ON DELETE CASCADE,
       "name" TEXT NOT NULL,
       "designation" TEXT NOT NULL,
+      "phone" TEXT,
       "monthlySalaryPaisa" BIGINT NOT NULL,
       "isActive" BOOLEAN NOT NULL DEFAULT true,
       "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE ("organizationId", "name")
     );
+    ALTER TABLE "Salary" ADD COLUMN IF NOT EXISTS "phone" TEXT;
+  `);
+
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS "SalaryPayment" (
+      "id" TEXT PRIMARY KEY,
+      "organizationId" TEXT NOT NULL REFERENCES "Organization"("id") ON DELETE CASCADE,
+      "salaryId" TEXT NOT NULL REFERENCES "Salary"("id") ON DELETE CASCADE,
+      "periodYear" INTEGER NOT NULL,
+      "periodMonth" INTEGER NOT NULL,
+      "duePaisa" BIGINT NOT NULL,
+      "paidPaisa" BIGINT NOT NULL,
+      "payDate" DATE NOT NULL,
+      "method" TEXT NOT NULL DEFAULT 'Cash',
+      "accountId" TEXT REFERENCES "FinancialAccount"("id") ON DELETE SET NULL,
+      "expenseId" TEXT,
+      "reference" TEXT,
+      "notes" TEXT,
+      "createdById" TEXT REFERENCES "User"("id") ON DELETE SET NULL,
+      "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS "SalaryPayment_org_period_idx" ON "SalaryPayment" ("organizationId", "periodYear", "periodMonth");
+    CREATE INDEX IF NOT EXISTS "SalaryPayment_salary_period_idx" ON "SalaryPayment" ("salaryId", "periodYear", "periodMonth");
   `);
 
   await client.query(`

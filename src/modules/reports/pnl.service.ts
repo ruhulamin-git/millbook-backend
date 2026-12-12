@@ -26,9 +26,16 @@ export function previousPeriod(p: PeriodDef): PeriodDef {
   return { start, end, label: "Previous period" };
 }
 
+function formatLocalIsoDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<PnlInput> {
-  const startStr = period.start.toISOString().slice(0, 10);
-  const endStr = period.end.toISOString().slice(0, 10);
+  const startStr = formatLocalIsoDate(period.start);
+  const endStr = formatLocalIsoDate(period.end);
 
   const [sales, saleItems, returns, returnItems, purchases, expenses, batches, batchOutputs, products, invBefore, invThrough, taxSetting] =
     await Promise.all([
@@ -187,12 +194,77 @@ export async function buildPnlReport(
   orgId: string,
   period: PnlPeriodQuery,
   withComparison = true
-): Promise<{ statement: PnlStatement; comparison: PnlDelta[]; previous: PnlStatement | null; period: PeriodDef; readiness: ReadinessItem[]; taxRatePct: number }> {
+): Promise<{
+  statement: PnlStatement;
+  comparison: PnlDelta[];
+  previous: PnlStatement | null;
+  period: PeriodDef;
+  readiness: ReadinessItem[];
+  taxRatePct: number;
+  appropriation: {
+    investorDistributionsPaisa: number;
+    retainedProfitPaisa: number;
+    payoutCount: number;
+  };
+  cashPosition: {
+    totalCashBankPaisa: number;
+    totalReceivablePaisa: number;
+    totalPayablePaisa: number;
+    inventoryValuePaisa: number;
+  };
+}> {
   const def = resolvePeriod(period.preset, period.opts);
-  const input = await buildPnlInput(orgId, def);
+  const startStr = formatLocalIsoDate(def.start);
+  const endStr = formatLocalIsoDate(def.end);
+
+  const [input, invDistRow, cashRow, recRow, payRow, stockValRow] = await Promise.all([
+    buildPnlInput(orgId, def),
+    queryOne<{ totalPaid: number; cnt: number }>(
+      `SELECT COALESCE(SUM("paidPaisa"), 0) AS "totalPaid", COUNT(*)::int AS cnt
+       FROM "InvestorPayout"
+       WHERE "organizationId" = $1 AND "paidPaisa" > 0 AND "payDate" IS NOT NULL
+         AND "payDate"::date >= $2::date AND "payDate"::date <= $3::date`,
+      [orgId, startStr, endStr]
+    ),
+    queryOne<{ total: number }>(
+      `SELECT COALESCE(SUM(a."openingPaisa" + COALESCE(t.net, 0)), 0) AS total
+       FROM "FinancialAccount" a
+       LEFT JOIN (
+         SELECT "accountId", SUM("amountPaisa" * "direction") AS net
+         FROM "AccountTransaction" WHERE "organizationId" = $1 GROUP BY "accountId"
+       ) t ON t."accountId" = a."id"
+       WHERE a."organizationId" = $1 AND a."isActive" = true`,
+      [orgId]
+    ),
+    queryOne<{ total: number }>(
+      `SELECT COALESCE(SUM("duePaisa"), 0) AS total FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL'`,
+      [orgId]
+    ),
+    queryOne<{ total: number }>(
+      `SELECT COALESCE(SUM("duePaisa"), 0) AS total FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL'`,
+      [orgId]
+    ),
+    queryOne<{ total: number }>(
+      `SELECT COALESCE(SUM("valuePaisa"), 0) AS total FROM "InventoryBalance" WHERE "organizationId" = $1`,
+      [orgId]
+    ),
+  ]);
+
   const statement = computePnl(input);
   const taxRatePct = input.taxRatePct ?? 15;
   const readiness = assessPnlReadiness(input, taxRatePct);
+  const investorDistributionsPaisa = Number(invDistRow?.totalPaid ?? 0);
+  const appropriation = {
+    investorDistributionsPaisa,
+    retainedProfitPaisa: statement.netProfit - investorDistributionsPaisa,
+    payoutCount: Number(invDistRow?.cnt ?? 0),
+  };
+  const cashPosition = {
+    totalCashBankPaisa: Number(cashRow?.total ?? 0),
+    totalReceivablePaisa: Number(recRow?.total ?? 0),
+    totalPayablePaisa: Number(payRow?.total ?? 0),
+    inventoryValuePaisa: Number(stockValRow?.total ?? 0),
+  };
 
   let previous: PnlStatement | null = null;
   let comparison: PnlDelta[] = [];
@@ -201,19 +273,19 @@ export async function buildPnlReport(
     previous = computePnl(prevInput);
     comparison = comparePnl(statement, previous);
   }
-  return { statement, comparison, previous, period: def, readiness, taxRatePct };
+  return { statement, comparison, previous, period: def, readiness, taxRatePct, appropriation, cashPosition };
 }
 
 export async function buildMonthlyBreakdown(orgId: string, start: Date, end: Date) {
   const months: { label: string; statement: PnlStatement }[] = [];
-  let cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
+  let cursor = new Date(start.getFullYear(), start.getMonth(), 1);
   while (cursor <= end) {
-    const mStart = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth(), 1));
-    const mEnd = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1) - 1);
-    const label = `${mStart.getUTCFullYear()}-${String(mStart.getUTCMonth() + 1).padStart(2, "0")}`;
+    const mStart = new Date(cursor.getFullYear(), cursor.getMonth(), 1, 0, 0, 0, 0);
+    const mEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0, 23, 59, 59, 999);
+    const label = `${mStart.getFullYear()}-${String(mStart.getMonth() + 1).padStart(2, "0")}`;
     const input = await buildPnlInput(orgId, { start: mStart < start ? start : mStart, end: mEnd > end ? end : mEnd, label });
     months.push({ label, statement: computePnl(input) });
-    cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
+    cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
   }
   return months;
 }

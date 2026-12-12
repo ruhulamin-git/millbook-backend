@@ -134,13 +134,22 @@ authRouter.post(
       customRoleName: string | null;
       customRoleActive: boolean | null;
       customRolePermissions: unknown;
+      managerRoleId: string | null;
+      managerRoleName: string | null;
+      managerRoleActive: boolean | null;
+      managerRolePermissions: unknown;
     }>(
       `SELECT m."organizationId", m."role", m."boardView", m."customRoleId",
               o."name" AS "orgName",
-              cr."name" AS "customRoleName", cr."isActive" AS "customRoleActive", cr."permissions" AS "customRolePermissions"
+              cr."name" AS "customRoleName", cr."isActive" AS "customRoleActive", cr."permissions" AS "customRolePermissions",
+              mcr."id" AS "managerRoleId", mcr."name" AS "managerRoleName",
+              mcr."isActive" AS "managerRoleActive", mcr."permissions" AS "managerRolePermissions"
        FROM "Membership" m
        JOIN "Organization" o ON o."id" = m."organizationId"
        LEFT JOIN "CustomRole" cr ON cr."id" = m."customRoleId"
+       LEFT JOIN "CustomRole" mcr
+         ON mcr."organizationId" = m."organizationId"
+        AND LOWER(mcr."name") = 'manager'
        WHERE m."userId" = $1
        ORDER BY m."createdAt" ASC
        LIMIT 1`,
@@ -155,7 +164,11 @@ authRouter.post(
           ? m.customRoleActive && Array.isArray(m.customRolePermissions)
             ? (m.customRolePermissions as string[])
             : []
-          : resolveDefaultPermissionsForLegacyRole(m.role);
+          : m.role === "MANAGER" && m.managerRoleId
+            ? m.managerRoleActive && Array.isArray(m.managerRolePermissions)
+              ? (m.managerRolePermissions as string[])
+              : []
+            : resolveDefaultPermissionsForLegacyRole(m.role);
 
     const accessToken = signAccessToken({
       sub: user.id,
@@ -179,6 +192,7 @@ authRouter.post(
     });
 
     setAuthCookies(res, accessToken, refreshToken);
+    res.clearCookie(VIEW_AS_COOKIE, getCookieBase());
     return res.json({
       ok: true,
       accessToken,
@@ -274,6 +288,7 @@ authRouter.get(
       `SELECT "id", "name", "address", "phone" FROM "Organization" WHERE "id" = $1 LIMIT 1`,
       [req.authUser.orgId]
     );
+    res.setHeader("Cache-Control", "no-store");
     return res.json({
       user: { ...req.authUser, orgName: org?.name ?? "MillBooks" },
       organization: org,

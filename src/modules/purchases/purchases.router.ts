@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { newId, query, queryOne, withTransaction, type DbClient } from "../../lib/db";
 import { purchaseInput, readInput } from "../../domain/api-input";
 import { getDateFilter } from "../../domain/date-filter";
-import { canCreatePurchase } from "../../domain/permissions";
+import { canCreatePurchase, PERMISSION_KEYS } from "../../domain/permissions";
 import { voidDocumentSchema } from "../../domain/schemas";
 import { toBaseKg } from "../../domain/units";
 import { audit } from "../../lib/audit";
@@ -12,7 +12,7 @@ import { assertDateUnlocked, businessDate, nonnegativePaisa, requireOrgAccount, 
 import { writeMovement } from "../../lib/inventory";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requireOwner, requirePermission } from "../../middleware/auth";
+import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 export async function voidPurchaseTx(
@@ -428,7 +428,7 @@ purchasesRouter.post(
 
 purchasesRouter.post(
   "/:id/void",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.PURCHASE_VOID),
   asyncHandler(async (req, res) => {
     const body = readInput(voidDocumentSchema, req.body);
     const orgId = req.authUser.orgId;

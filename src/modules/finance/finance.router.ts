@@ -4,13 +4,13 @@ import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { expenseInput, paymentInput, readInput, transferInput } from "../../domain/api-input";
 import { getDateFilter } from "../../domain/date-filter";
 import { canCreateExpense, canCreatePayment, canManageAccounts, canManageSalaries, canReconcile, canViewOverheads, PERMISSION_KEYS } from "../../domain/permissions";
-import { createAccountSchema, createSalarySchema, reconciliationSchema, updateAccountSchema, updateExpenseSchema, updatePaymentSchema, updateSalarySchema } from "../../domain/schemas";
+import { createAccountSchema, createSalarySchema, paySalarySchema, reconciliationSchema, updateAccountSchema, updateExpenseSchema, updatePaymentSchema, updateSalarySchema } from "../../domain/schemas";
 import { audit } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, positivePaisa, requireOrgAccount, requireOrgParty } from "../../lib/guards";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requireOwner, requirePermission, requirePermissionKey } from "../../middleware/auth";
+import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 import { generatePaymentReceiptPdf } from "../../lib/pdf";
 
@@ -244,7 +244,7 @@ financeRouter.post(
 
 financeRouter.patch(
   "/payments/:id",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.PAYMENT_EDIT),
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     const orgId = req.authUser.orgId;
@@ -290,7 +290,7 @@ financeRouter.patch(
 
 financeRouter.delete(
   "/payments/:id",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.PAYMENT_DELETE),
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     const orgId = req.authUser.orgId;
@@ -458,7 +458,7 @@ financeRouter.post(
 
 financeRouter.patch(
   "/expenses/:id",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.EXPENSE_EDIT),
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     const orgId = req.authUser.orgId;
@@ -547,6 +547,7 @@ financeRouter.delete(
     await assertDateUnlocked(orgId, String(existing.expenseDate).slice(0, 10));
 
     await withTransaction(async (tx) => {
+      await query(`DELETE FROM "SalaryPayment" WHERE "organizationId" = $1 AND "expenseId" = $2`, [orgId, id], tx);
       await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'EXPENSE' AND "referenceId" = $2`, [orgId, id], tx);
       await query(`DELETE FROM "Expense" WHERE "id" = $1`, [id], tx);
     });
@@ -557,14 +558,49 @@ financeRouter.delete(
   })
 );
 
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 financeRouter.get(
   "/overheads",
   requirePermission(canViewOverheads),
   asyncHandler(async (req, res) => {
     const orgId = req.authUser.orgId;
     const isOwner = canManageSalaries(req.authUser);
+    const q = req.query as Record<string, string | undefined>;
+    const now = new Date();
+    const periodYear = Math.min(2055, Math.max(2015, Number(q.year) || now.getFullYear()));
+    const periodMonth = Math.min(12, Math.max(1, Number(q.month) || now.getMonth() + 1));
+
     const [salaries, factoryExpenses] = await Promise.all([
-      query<any>(`SELECT * FROM "Salary" WHERE "organizationId" = $1 AND "isActive" = true ORDER BY "name" ASC`, [orgId]),
+      query<any>(
+        `SELECT s.*,
+                COALESCE(mp."paidThisMonthPaisa", 0) AS "paidThisMonthPaisa",
+                COALESCE(mp."paymentCountThisMonth", 0)::int AS "paymentCountThisMonth",
+                mp."lastPayDate" AS "lastPayDate",
+                COALESCE(lp."lifetimePaidPaisa", 0) AS "lifetimePaidPaisa",
+                COALESCE(lp."totalPaymentsCount", 0)::int AS "totalPaymentsCount"
+         FROM "Salary" s
+         LEFT JOIN (
+           SELECT "salaryId",
+                  COALESCE(SUM("paidPaisa"), 0) AS "paidThisMonthPaisa",
+                  COUNT(*)::int AS "paymentCountThisMonth",
+                  MAX("payDate") AS "lastPayDate"
+           FROM "SalaryPayment"
+           WHERE "organizationId" = $1 AND "periodYear" = $2 AND "periodMonth" = $3
+           GROUP BY "salaryId"
+         ) mp ON mp."salaryId" = s."id"
+         LEFT JOIN (
+           SELECT "salaryId",
+                  COALESCE(SUM("paidPaisa"), 0) AS "lifetimePaidPaisa",
+                  COUNT(*)::int AS "totalPaymentsCount"
+           FROM "SalaryPayment"
+           WHERE "organizationId" = $1
+           GROUP BY "salaryId"
+         ) lp ON lp."salaryId" = s."id"
+         WHERE s."organizationId" = $1 AND s."isActive" = true
+         ORDER BY s."name" ASC`,
+        [orgId, periodYear, periodMonth]
+      ),
       query<any>(
         `SELECT e.*, c."name" AS "catName", c."pnlGroup" AS "catGroup"
          FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
@@ -573,11 +609,137 @@ financeRouter.get(
         [orgId]
       ),
     ]);
+
+    const enriched = salaries.map((s) => {
+      const agreed = Number(s.monthlySalaryPaisa ?? 0);
+      const paidMonth = Number(s.paidThisMonthPaisa ?? 0);
+      const remaining = Math.max(0, agreed - paidMonth);
+      const monthStatus = paidMonth >= agreed && agreed > 0 ? "PAID" : paidMonth > 0 ? "PARTIAL" : "UNPAID";
+      return serialize({
+        ...s,
+        monthlySalaryPaisa: agreed,
+        paidThisMonthPaisa: paidMonth,
+        remainingThisMonthPaisa: remaining,
+        monthStatus,
+        paymentCountThisMonth: Number(s.paymentCountThisMonth ?? 0),
+        lifetimePaidPaisa: Number(s.lifetimePaidPaisa ?? 0),
+        totalPaymentsCount: Number(s.totalPaymentsCount ?? 0),
+      });
+    });
+
+    const monthlySalaryTotalPaisa = enriched.reduce((a, s) => a + Number(s.monthlySalaryPaisa), 0);
+    const paidThisMonthTotalPaisa = enriched.reduce((a, s) => a + Number(s.paidThisMonthPaisa), 0);
+    const remainingThisMonthTotalPaisa = enriched.reduce((a, s) => a + Number(s.remainingThisMonthPaisa), 0);
+    const paidStaffCount = enriched.filter((s) => s.monthStatus === "PAID").length;
+    const partialStaffCount = enriched.filter((s) => s.monthStatus === "PARTIAL").length;
+    const unpaidStaffCount = enriched.filter((s) => s.monthStatus === "UNPAID").length;
+
     return res.json({
-      monthlySalaryTotalPaisa: salaries.reduce((a, s) => a + Number(s.monthlySalaryPaisa), 0),
-      staffCount: salaries.length,
-      salaries: isOwner ? serialize(salaries) : [],
+      periodYear,
+      periodMonth,
+      monthlySalaryTotalPaisa,
+      paidThisMonthTotalPaisa,
+      remainingThisMonthTotalPaisa,
+      paidStaffCount,
+      partialStaffCount,
+      unpaidStaffCount,
+      staffCount: enriched.length,
+      salaries: isOwner ? enriched : [],
       expenses: factoryExpenses.map((e) => serialize({ ...e, category: { id: e.categoryId, name: e.catName, pnlGroup: e.catGroup } })),
+    });
+  })
+);
+
+financeRouter.get(
+  "/salaries/payments",
+  requirePermission(canManageSalaries, "Salary permission required"),
+  asyncHandler(async (req, res) => {
+    const q = req.query as Record<string, string | undefined>;
+    const orgId = req.authUser.orgId;
+    const dateFilter = getDateFilter(q);
+    const { page, limit, offset } = parsePagination(q, 20, 200);
+    const conds = [`sp."organizationId" = $1`];
+    const params: unknown[] = [orgId];
+
+    if (q.salaryId && q.salaryId !== "ALL") {
+      params.push(q.salaryId);
+      conds.push(`sp."salaryId" = $${params.length}`);
+    }
+    if (q.year && Number(q.year) >= 2015) {
+      params.push(Number(q.year));
+      conds.push(`sp."periodYear" = $${params.length}`);
+    }
+    if (q.month && Number(q.month) >= 1 && Number(q.month) <= 12) {
+      params.push(Number(q.month));
+      conds.push(`sp."periodMonth" = $${params.length}`);
+    }
+    if (dateFilter?.gte) {
+      params.push(dateFilter.gte.toISOString().slice(0, 10));
+      conds.push(`sp."payDate" >= $${params.length}::date`);
+    }
+    if (dateFilter?.lte) {
+      params.push(dateFilter.lte.toISOString().slice(0, 10));
+      conds.push(`sp."payDate" <= $${params.length}::date`);
+    }
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
+      const s = `$${params.length}`;
+      conds.push(`(sal."name" ILIKE ${s} OR sal."designation" ILIKE ${s} OR COALESCE(sp."reference",'') ILIKE ${s} OR COALESCE(sp."notes",'') ILIKE ${s})`);
+    }
+
+    const countParams = [...params];
+    params.push(limit, offset);
+
+    const [rows, countRow, sumRow] = await Promise.all([
+      query<any>(
+        `SELECT sp.*,
+                sal."name" AS "staffName", sal."designation" AS "staffDesignation", sal."phone" AS "staffPhone",
+                sal."monthlySalaryPaisa" AS "staffMonthlySalaryPaisa",
+                a."name" AS "accountName", a."type" AS "accountType"
+         FROM "SalaryPayment" sp
+         JOIN "Salary" sal ON sal."id" = sp."salaryId"
+         LEFT JOIN "FinancialAccount" a ON a."id" = sp."accountId"
+         WHERE ${conds.join(" AND ")}
+         ORDER BY sp."periodYear" DESC, sp."periodMonth" DESC, sp."payDate" DESC, sp."createdAt" DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      ),
+      queryOne<{ total: number }>(
+        `SELECT COUNT(*)::int AS total
+         FROM "SalaryPayment" sp
+         JOIN "Salary" sal ON sal."id" = sp."salaryId"
+         WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+      queryOne<{ totalPaidPaisa: number; totalCount: number }>(
+        `SELECT COALESCE(SUM(sp."paidPaisa"), 0) AS "totalPaidPaisa", COUNT(*)::int AS "totalCount"
+         FROM "SalaryPayment" sp
+         JOIN "Salary" sal ON sal."id" = sp."salaryId"
+         WHERE ${conds.join(" AND ")}`,
+        countParams
+      ),
+    ]);
+
+    return res.json({
+      payments: rows.map((r) =>
+        serialize({
+          ...r,
+          periodLabel: `${MONTH_NAMES[(Number(r.periodMonth) || 1) - 1] ?? r.periodMonth} ${r.periodYear}`,
+          staff: {
+            id: r.salaryId,
+            name: r.staffName,
+            designation: r.staffDesignation,
+            phone: r.staffPhone,
+            monthlySalaryPaisa: Number(r.staffMonthlySalaryPaisa ?? 0),
+          },
+          account: r.accountId ? { id: r.accountId, name: r.accountName, type: r.accountType } : null,
+        })
+      ),
+      pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
+      summary: {
+        totalPaidPaisa: Number(sumRow?.totalPaidPaisa ?? 0),
+        totalCount: Number(sumRow?.totalCount ?? 0),
+      },
     });
   })
 );
@@ -588,11 +750,176 @@ financeRouter.post(
   asyncHandler(async (req, res) => {
     const body = readInput(createSalarySchema, req.body);
     const salary = await queryOne(
-      `INSERT INTO "Salary" ("id","organizationId","name","designation","monthlySalaryPaisa","isActive")
-       VALUES ($1,$2,$3,$4,$5,true) RETURNING *`,
-      [newId(), req.authUser.orgId, body.name, body.designation, positivePaisa(body.monthlySalaryTaka, "Monthly salary")]
+      `INSERT INTO "Salary" ("id","organizationId","name","designation","phone","monthlySalaryPaisa","isActive")
+       VALUES ($1,$2,$3,$4,$5,$6,true) RETURNING *`,
+      [newId(), req.authUser.orgId, body.name, body.designation, body.phone ?? null, positivePaisa(body.monthlySalaryTaka, "Monthly salary")]
     );
     return res.status(201).json({ ok: true, salary: serialize(salary) });
+  })
+);
+
+financeRouter.post(
+  "/salaries/:id/pay",
+  requirePermission(canManageSalaries, "Salary permission required"),
+  asyncHandler(async (req, res) => {
+    const salaryId = String(req.params.id);
+    const orgId = req.authUser.orgId;
+    const userId = req.authUser.id;
+    const body = readInput(paySalarySchema, req.body);
+    const paidPaisa = positivePaisa(body.amountTaka, "Salary payment amount");
+    businessDate(body.payDate);
+    await assertDateUnlocked(orgId, body.payDate);
+
+    const created = await withTransaction(async (tx) => {
+      const staff = await queryOne<any>(
+        `SELECT * FROM "Salary" WHERE "id" = $1 AND "organizationId" = $2`,
+        [salaryId, orgId],
+        tx
+      );
+      if (!staff) throw notFound("Staff member not found");
+      await requireOrgAccount(tx, orgId, body.accountId);
+
+      // Resolve ExpenseCategory for payroll so P&L and Expense Register stay 100% accurate
+      let categoryId = body.categoryId ?? null;
+      if (categoryId) {
+        const cat = await queryOne<{ id: string }>(
+          `SELECT "id" FROM "ExpenseCategory" WHERE "id" = $1 AND "organizationId" = $2`,
+          [categoryId, orgId],
+          tx
+        );
+        if (!cat) throw new Error("Selected expense category not found");
+      } else {
+        const defaultCat = await queryOne<{ id: string }>(
+          `SELECT "id" FROM "ExpenseCategory"
+           WHERE "organizationId" = $1 AND "direction" = 'EXPENSE'
+           ORDER BY
+             CASE
+               WHEN LOWER("name") LIKE '%salar%' THEN 0
+               WHEN LOWER("name") LIKE '%labor%' OR LOWER("name") LIKE '%labour%' THEN 1
+               WHEN "pnlGroup" = 'ADMIN' THEN 2
+               ELSE 3
+             END,
+             "createdAt" ASC
+           LIMIT 1`,
+          [orgId],
+          tx
+        );
+        categoryId = defaultCat?.id ?? null;
+      }
+
+      const monthText = `${MONTH_NAMES[body.periodMonth - 1]} ${body.periodYear}`;
+      const desc = `Salary — ${staff.name} (${monthText})`;
+
+      let expenseId: string | null = null;
+      if (categoryId) {
+        expenseId = newId();
+        await query(
+          `INSERT INTO "Expense" ("id","organizationId","expenseDate","categoryId","description","amountPaisa","method","accountId","vendor","reference","notes","createdById","idempotencyKey")
+           VALUES ($1,$2,$3::date,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          [
+            expenseId,
+            orgId,
+            body.payDate,
+            categoryId,
+            desc,
+            paidPaisa,
+            body.method || "Cash",
+            body.accountId || null,
+            staff.name,
+            body.reference || null,
+            body.notes || null,
+            userId,
+            randomUUID(),
+          ],
+          tx
+        );
+      }
+
+      const spId = newId();
+      const sp = await queryOne<any>(
+        `INSERT INTO "SalaryPayment" ("id","organizationId","salaryId","periodYear","periodMonth","duePaisa","paidPaisa","payDate","method","accountId","expenseId","reference","notes","createdById")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11,$12,$13,$14)
+         RETURNING *`,
+        [
+          spId,
+          orgId,
+          salaryId,
+          body.periodYear,
+          body.periodMonth,
+          Number(staff.monthlySalaryPaisa),
+          paidPaisa,
+          body.payDate,
+          body.method || "Cash",
+          body.accountId || null,
+          expenseId,
+          body.reference || null,
+          body.notes || null,
+          userId,
+        ],
+        tx
+      );
+
+      if (body.accountId) {
+        await query(
+          `INSERT INTO "AccountTransaction" ("id","organizationId","accountId","txnDate","type","direction","amountPaisa","referenceType","referenceId","description","createdById")
+           VALUES ($1,$2,$3,$4::date,'PAYMENT'::"AccountTxnType",-1,$5,$6,$7,$8,$9)`,
+          [
+            newId(),
+            orgId,
+            body.accountId,
+            body.payDate,
+            paidPaisa,
+            expenseId ? "EXPENSE" : "SALARY_PAYMENT",
+            expenseId ?? spId,
+            desc,
+            userId,
+          ],
+          tx
+        );
+      }
+
+      return { ...sp, staffName: staff.name, staffDesignation: staff.designation };
+    });
+
+    await audit({ orgId, actorId: userId, action: "SALARY_PAYMENT_CREATE", entityType: "SALARY_PAYMENT", entityId: created.id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "EXPENSE", entityId: created.id, action: "created" });
+    return res.status(201).json({ ok: true, payment: serialize(created) });
+  })
+);
+
+financeRouter.delete(
+  "/salaries/payments/:paymentId",
+  requirePermission(canManageSalaries, "Salary permission required"),
+  asyncHandler(async (req, res) => {
+    const paymentId = String(req.params.paymentId);
+    const orgId = req.authUser.orgId;
+    const existing = await queryOne<any>(
+      `SELECT * FROM "SalaryPayment" WHERE "id" = $1 AND "organizationId" = $2`,
+      [paymentId, orgId]
+    );
+    if (!existing) throw notFound("Salary payment not found");
+    await assertDateUnlocked(orgId, String(existing.payDate).slice(0, 10));
+
+    await withTransaction(async (tx) => {
+      if (existing.expenseId) {
+        await query(
+          `DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'EXPENSE' AND "referenceId" = $2`,
+          [orgId, existing.expenseId],
+          tx
+        );
+        await query(`DELETE FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [existing.expenseId, orgId], tx);
+      }
+      await query(
+        `DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'SALARY_PAYMENT' AND "referenceId" = $2`,
+        [orgId, paymentId],
+        tx
+      );
+      await query(`DELETE FROM "SalaryPayment" WHERE "id" = $1 AND "organizationId" = $2`, [paymentId, orgId], tx);
+    });
+
+    await audit({ orgId, actorId: req.authUser.id, action: "SALARY_PAYMENT_DELETE", entityType: "SALARY_PAYMENT", entityId: paymentId, oldJson: serialize(existing) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "EXPENSE", entityId: paymentId, action: "deleted" });
+    return res.json({ ok: true, id: paymentId });
   })
 );
 
@@ -609,13 +936,16 @@ financeRouter.patch(
       `UPDATE "Salary"
        SET "name" = COALESCE($1, "name"),
            "designation" = COALESCE($2, "designation"),
-           "monthlySalaryPaisa" = COALESCE($3, "monthlySalaryPaisa"),
+           "phone" = CASE WHEN $3::boolean THEN $4 ELSE "phone" END,
+           "monthlySalaryPaisa" = COALESCE($5, "monthlySalaryPaisa"),
            "updatedAt" = CURRENT_TIMESTAMP
-       WHERE "id" = $4 AND "organizationId" = $5
+       WHERE "id" = $6 AND "organizationId" = $7
        RETURNING *`,
       [
         body.name?.trim() ?? null,
         body.designation?.trim() ?? null,
+        body.phone !== undefined,
+        body.phone ?? null,
         body.monthlySalaryTaka !== undefined ? positivePaisa(body.monthlySalaryTaka, "Monthly salary") : null,
         id,
         orgId,

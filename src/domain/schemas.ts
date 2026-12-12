@@ -124,10 +124,28 @@ export const updateAccountSchema = createAccountSchema.partial();
 export const createSalarySchema = z.object({
   name: z.string().trim().min(2).max(100),
   designation: z.string().trim().min(1).max(100),
+  phone: optionalPhoneSchema,
   monthlySalaryTaka: z.number().finite().positive(),
 });
 
-export const updateSalarySchema = createSalarySchema.partial();
+export const updateSalarySchema = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  designation: z.string().trim().min(1).max(100).optional(),
+  phone: nullablePhoneSchema,
+  monthlySalaryTaka: z.number().finite().positive().optional(),
+});
+
+export const paySalarySchema = z.object({
+  periodYear: z.number().int().min(2015).max(2055),
+  periodMonth: z.number().int().min(1).max(12),
+  payDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD"),
+  amountTaka: z.number().finite().positive("Salary amount must be greater than zero"),
+  method: z.string().trim().min(1).max(100).default("Cash"),
+  accountId: z.string().min(1).optional(),
+  categoryId: z.string().min(1).optional(),
+  reference: z.string().trim().max(200).optional(),
+  notes: z.string().trim().max(1000).optional(),
+});
 
 export const updateExpenseSchema = z.object({
   expenseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").optional(),

@@ -263,11 +263,11 @@ export function assessPnlReadiness(input: PnlInput, taxRatePct: number): Readine
 
   out.push(hasSales
     ? { key: "sales", area: "Sales", status: "ok", message: `${input.sales.length} invoice(s) feed revenue.`, href: "/sales" }
-    : { key: "sales", area: "Sales", status: "missing", message: "No sales recorded for this period — enter sales in the Sales module.", href: "/sales/new" });
+    : { key: "sales", area: "Sales", status: "missing", message: "No sales recorded for this period — enter sales in the Sales module.", href: "/sales" });
 
   out.push(hasPurchases || hasProduction
     ? { key: "purchases", area: "Purchases", status: "ok", message: `${input.purchases.length} purchase(s)${hasProduction ? ` + ${input.production.length} production batch(es)` : ""} feed COGS.`, href: "/purchases" }
-    : { key: "purchases", area: "Purchases", status: "missing", message: "No purchases or production for this period — COGS has no source. Enter purchases (raw material).", href: "/purchases/new" });
+    : { key: "purchases", area: "Purchases", status: "missing", message: "No purchases or production for this period — COGS has no source. Enter purchases (raw material).", href: "/purchases" });
 
   out.push(hasExpenses
     ? { key: "expenses", area: "Expenses", status: "ok", message: "Operating expenses recorded.", href: "/expenses" }
@@ -277,7 +277,7 @@ export function assessPnlReadiness(input: PnlInput, taxRatePct: number): Readine
     out.push({ key: "directcost", area: "Expenses", status: "info", message: "No direct production cost entered — add labor/electricity/fuel on the batch or as a DIRECT_PRODUCTION category.", href: "/production" });
   }
   if (openingTotal === 0 && hasSales) {
-    out.push({ key: "opening", area: "Masters", status: "info", message: "No opening stock recorded — opening inventory is assumed to be zero.", href: "/stock/opening" });
+    out.push({ key: "opening", area: "Masters", status: "info", message: "No opening stock recorded — opening inventory is assumed to be zero.", href: "/stock" });
   }
   out.push(taxRatePct > 0
     ? { key: "tax", area: "Tax", status: "ok", message: `Tax is applied automatically at ${taxRatePct}% when no explicit tax entries exist.`, href: "/settings" }
@@ -289,7 +289,8 @@ export function assessPnlReadiness(input: PnlInput, taxRatePct: number): Readine
 /* ---------------- Period helpers ---------------- */
 
 export type PeriodPreset =
-  | "today" | "yesterday" | "this_week" | "this_month" | "prev_month" | "last_6m"
+  | "today" | "yesterday" | "this_week" | "this_month" | "prev_month" | "last_month"
+  | "this_quarter" | "last_6m"
   | "this_year" | "last_year" | "this_fy" | "last_fy" | "custom"
   | "month" | "year" | "day";
 
@@ -330,7 +331,14 @@ export function resolvePeriod(preset: PeriodPreset, opts: { date?: string; month
     case "day": { const d = opts.date ? new Date(opts.date) : now; return { start: startOfDay(d), end: endOfDay(d), label: fmt(d) }; }
     case "this_week": { const d = new Date(now); const day = (d.getDay() + 6) % 7; d.setDate(d.getDate() - day); return { start: startOfDay(d), end: endOfDay(now), label: "This week" }; }
     case "this_month": return { start: startOfMonth(now), end: endOfDay(now), label: `${MONTHS[now.getMonth()]} ${now.getFullYear()}` };
-    case "prev_month": { const p = new Date(now.getFullYear(), now.getMonth() - 1, 1); return { start: startOfMonth(p), end: endOfMonth(p), label: `${MONTHS[p.getMonth()]} ${p.getFullYear()}` }; }
+    case "prev_month":
+    case "last_month": { const p = new Date(now.getFullYear(), now.getMonth() - 1, 1); return { start: startOfMonth(p), end: endOfMonth(p), label: `${MONTHS[p.getMonth()]} ${p.getFullYear()}` }; }
+    case "this_quarter": {
+      const qIdx = Math.floor(now.getMonth() / 3);
+      const qStart = new Date(now.getFullYear(), qIdx * 3, 1);
+      const qEnd = endOfMonth(new Date(now.getFullYear(), qIdx * 3 + 2, 1));
+      return { start: startOfMonth(qStart), end: qEnd, label: `Q${qIdx + 1} ${now.getFullYear()}` };
+    }
     case "last_6m": {
       const st = new Date(now.getFullYear(), now.getMonth() - 5, 1);
       const sameYear = st.getFullYear() === now.getFullYear();

@@ -4,14 +4,14 @@ import { newId, query, queryOne, withTransaction } from "../../lib/db";
 import { productionInput, readInput } from "../../domain/api-input";
 import { getDateFilter } from "../../domain/date-filter";
 import { calcProduction } from "../../domain/finance";
-import { canCreateProduction } from "../../domain/permissions";
+import { canCreateProduction, PERMISSION_KEYS } from "../../domain/permissions";
 import { audit } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, nonnegativePaisa, requireOrgProducts } from "../../lib/guards";
 import { writeMovement } from "../../lib/inventory";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requireOwner, requirePermission } from "../../middleware/auth";
+import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 export const productionRouter = Router();
@@ -258,7 +258,7 @@ productionRouter.post(
 
 productionRouter.delete(
   "/:id",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.PRODUCTION_DELETE),
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     const orgId = req.authUser.orgId;

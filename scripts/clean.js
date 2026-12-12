@@ -10,7 +10,7 @@ const { runInTransaction } = require('./db');
 const TABLES = [
   '"Notification"', '"Alert"', '"Attachment"', '"AuditLog"', '"CorrectionRequest"',
   '"DailyClosing"', '"InvestorPayout"', '"InvestorPayoutAgreement"', '"InvestorCapitalTransaction"',
-  '"Investor"', '"Expense"', '"ExpenseCategory"', '"Salary"', '"ProductionOutput"', '"ProductionBatch"',
+  '"Investor"', '"SalaryPayment"', '"Expense"', '"ExpenseCategory"', '"Salary"', '"ProductionOutput"', '"ProductionBatch"',
   '"StockTakeItem"', '"StockTake"', '"InventoryBalance"', '"InventoryMovement"',
   '"PaymentAllocation"', '"Payment"', '"SalesReturnItem"', '"SalesReturn"',
   '"SaleItem"', '"Sale"', '"InvoiceSequence"', '"PurchaseItem"', '"Purchase"',

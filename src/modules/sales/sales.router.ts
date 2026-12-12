@@ -5,7 +5,7 @@ import { generateSalesInvoicePdf } from "../../lib/pdf";
 import { readInput, returnInput, saleInput } from "../../domain/api-input";
 import { getDateFilter } from "../../domain/date-filter";
 import { invoiceNumber } from "../../domain/invoice";
-import { canCreateSale } from "../../domain/permissions";
+import { canCreateSale, PERMISSION_KEYS } from "../../domain/permissions";
 import { voidDocumentSchema } from "../../domain/schemas";
 import { toBaseKg } from "../../domain/units";
 import { audit } from "../../lib/audit";
@@ -14,7 +14,7 @@ import { assertDateUnlocked, businessDate, nonnegativePaisa, requireOrgAccount, 
 import { writeMovement } from "../../lib/inventory";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requireOwner, requirePermission } from "../../middleware/auth";
+import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 
 export async function voidSaleTx(
@@ -378,7 +378,7 @@ salesRouter.post(
 
 salesRouter.delete(
   "/returns/:id",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.SALE_RETURN_DELETE),
   asyncHandler(async (req, res) => {
     const id = String(req.params.id);
     const orgId = req.authUser.orgId;
@@ -630,7 +630,7 @@ salesRouter.post(
 
 salesRouter.post(
   "/:id/void",
-  requireOwner,
+  requirePermissionKey(PERMISSION_KEYS.SALE_VOID),
   asyncHandler(async (req, res) => {
     const body = readInput(voidDocumentSchema, req.body);
     const orgId = req.authUser.orgId;
