@@ -102,6 +102,38 @@ describe("MillBooks Standalone Express Backend", () => {
       .set("Authorization", `Bearer ${ownerToken}`);
     expect(mixedCaseBypass.status).toBe(400);
     expect(mixedCaseBypass.body.code).toBe("CONFIRM_DELETE_REQUIRED");
+
+    // Audit log delete is strictly Owner-only + DELETE/password gated
+    const managerToken = signAccessToken({
+      sub: "u-mgr",
+      orgId: "org-1",
+      role: "MANAGER",
+      name: "Manager",
+      email: "mgr@millbooks.local",
+    });
+    const mgrAuditDel = await request(app)
+      .delete("/api/v1/audit?olderThanDays=90")
+      .set("Authorization", `Bearer ${managerToken}`);
+    expect(mgrAuditDel.status).toBe(403);
+
+    const previewAuditDel = await request(app)
+      .delete("/api/v1/audit/log-1")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("Cookie", ["mb_view_as=MANAGER"]);
+    expect(previewAuditDel.status).toBe(403);
+
+    const ownerAuditNoConfirm = await request(app)
+      .delete("/api/v1/audit?olderThanDays=90")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(ownerAuditNoConfirm.status).toBe(400);
+    expect(ownerAuditNoConfirm.body.code).toBe("CONFIRM_DELETE_REQUIRED");
+
+    const ownerAuditWrongPw = await request(app)
+      .delete("/api/v1/audit/log-1")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("X-Confirm-Delete", "DELETE")
+      .set("X-Admin-Password", "wrong-password");
+    expect(ownerAuditWrongPw.status).toBe(403);
   });
 
   it("generates valid PDF documents with Bengali Unicode text without crashing", async () => {

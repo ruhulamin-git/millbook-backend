@@ -5,11 +5,11 @@ import { canApproveCorrection, canRequestCorrection, canViewAudit, PERMISSION_KE
 import { alertAckSchema, correctionDecisionSchema, correctionRequestSchema } from "../../domain/schemas";
 import { getDateFilter } from "../../domain/date-filter";
 import { audit, notifyOwner } from "../../lib/audit";
-import { asyncHandler, conflict, notFound } from "../../lib/errors";
+import { AppError, asyncHandler, conflict, notFound } from "../../lib/errors";
 import { assertDateUnlocked } from "../../lib/guards";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
-import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
+import { requireAuth, requireDeleteAuth, requireOwner, requirePermission, requirePermissionKey } from "../../middleware/auth";
 import { realtime } from "../../realtime/socket";
 import { voidSaleTx } from "../sales/sales.router";
 import { voidPurchaseTx } from "../purchases/purchases.router";
@@ -369,5 +369,75 @@ governanceRouter.get(
       ),
       pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
     });
+  })
+);
+
+governanceRouter.delete(
+  "/audit/:id",
+  requireOwner,
+  requireDeleteAuth,
+  asyncHandler(async (req, res) => {
+    const orgId = req.authUser.orgId;
+    const id = String(req.params.id);
+    const deleted = await queryOne<{ id: string }>(
+      `DELETE FROM "AuditLog" WHERE "id" = $1 AND "organizationId" = $2 RETURNING "id"`,
+      [id, orgId]
+    );
+    if (!deleted) throw notFound("Audit log entry not found");
+    return res.json({ ok: true, deletedId: deleted.id });
+  })
+);
+
+governanceRouter.delete(
+  "/audit",
+  requireOwner,
+  requireDeleteAuth,
+  asyncHandler(async (req, res) => {
+    const orgId = req.authUser.orgId;
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids = Array.from(new Set(rawIds.map((v: unknown) => String(v ?? "").trim()).filter(Boolean)));
+
+    if (ids.length > 0) {
+      if (ids.length > 500) {
+        throw new AppError("You can bulk delete at most 500 audit logs at once", 400, "VALIDATION_ERROR");
+      }
+      const deleted = await query<{ id: string }>(
+        `DELETE FROM "AuditLog" WHERE "organizationId" = $1 AND "id" = ANY($2::text[]) RETURNING "id"`,
+        [orgId, ids]
+      );
+      return res.json({ ok: true, deletedCount: deleted.length });
+    }
+
+    const q = req.query as Record<string, string | undefined>;
+    const mode = String(q.mode ?? "").toLowerCase();
+    const entityType = q.entityType && q.entityType !== "ALL" ? String(q.entityType).trim() : "";
+    const olderThanDaysRaw = q.olderThanDays ? Number(q.olderThanDays) : null;
+    const beforeDate = q.beforeDate?.trim() || "";
+
+    const conds = [`"organizationId" = $1`];
+    const params: unknown[] = [orgId];
+
+    if (entityType) {
+      params.push(entityType);
+      conds.push(`"entityType" = $${params.length}`);
+    }
+
+    if (mode === "all") {
+      // Delete all matching audit logs for this organization
+    } else if (olderThanDaysRaw !== null && Number.isInteger(olderThanDaysRaw) && olderThanDaysRaw >= 1 && olderThanDaysRaw <= 3650) {
+      params.push(olderThanDaysRaw);
+      conds.push(`"createdAt" < (CURRENT_TIMESTAMP - ($${params.length}::int * INTERVAL '1 day'))`);
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(beforeDate)) {
+      params.push(beforeDate);
+      conds.push(`("createdAt")::date <= $${params.length}::date`);
+    } else {
+      throw new AppError("Provide ids[], olderThanDays (1-3650), beforeDate (YYYY-MM-DD), or mode=all", 400, "VALIDATION_ERROR");
+    }
+
+    const deleted = await query<{ id: string }>(
+      `DELETE FROM "AuditLog" WHERE ${conds.join(" AND ")} RETURNING "id"`,
+      params
+    );
+    return res.json({ ok: true, deletedCount: deleted.length });
   })
 );
