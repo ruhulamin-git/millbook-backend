@@ -45,6 +45,7 @@ export const PERMISSION_KEYS = {
 
   PRODUCTION_VIEW: "production:view",
   PRODUCTION_CREATE: "production:create",
+  PRODUCTION_EDIT: "production:edit",
   PRODUCTION_DELETE: "production:delete",
 
   SALE_VIEW: "sale:view",
@@ -123,6 +124,7 @@ export const DEFAULT_MANAGER_PERMISSIONS: PermissionKey[] = [
   P.PURCHASE_CREATE,
   P.PRODUCTION_VIEW,
   P.PRODUCTION_CREATE,
+  P.PRODUCTION_EDIT,
   P.SALE_VIEW,
   P.SALE_CREATE,
   P.SALE_RETURN,

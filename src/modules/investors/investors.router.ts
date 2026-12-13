@@ -46,9 +46,13 @@ investorsRouter.get(
   requirePermission(canViewInvestors, "Owner only"),
   asyncHandler(async (req, res) => {
     const orgId = req.authUser.orgId;
-    const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-    const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1).toISOString().slice(0, 10);
+    const dhakaNow = new Date(Date.now() + 6 * 60 * 60 * 1000);
+    const curY = dhakaNow.getUTCFullYear();
+    const curM = dhakaNow.getUTCMonth();
+    const monthStart = `${curY}-${String(curM + 1).padStart(2, "0")}-01`;
+    const sixAgoDate = new Date(Date.UTC(curY, curM - 5, 1));
+    const sixMonthsAgo = sixAgoDate.toISOString().slice(0, 10);
+    const now = new Date(Date.UTC(curY, curM, dhakaNow.getUTCDate()));
 
     const [investors, capTxns, agreements, payouts, acctTxns, salesMonth, expensesMonth, trailingSales, trailingExpenses] = await Promise.all([
       query<any>(`SELECT * FROM "Investor" WHERE "organizationId" = $1 ORDER BY "createdAt" ASC`, [orgId]),
@@ -373,22 +377,41 @@ investorsRouter.delete(
   asyncHandler(async (req, res) => {
     const orgId = req.authUser.orgId;
     const inv = await withTransaction(async (tx) => {
-      const found = await queryOne<{ id: string; name: string }>(`SELECT "id","name" FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId], tx);
+      const found = await queryOne<{ id: string; name: string }>(
+        `SELECT "id","name" FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`,
+        [String(req.params.id), orgId],
+        tx
+      );
       if (!found) throw notFound("Investor not found");
       const [payouts, capTxns] = await Promise.all([
-        query<{ id: string }>(`SELECT "id" FROM "InvestorPayout" WHERE "organizationId" = $1 AND "investorId" = $2`, [orgId, found.id], tx),
-        query<{ id: string }>(`SELECT "id" FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1 AND "investorId" = $2`, [orgId, found.id], tx),
+        query<{ id: string; payDate: string | null }>(`SELECT "id", "payDate" FROM "InvestorPayout" WHERE "organizationId" = $1 AND "investorId" = $2`, [orgId, found.id], tx),
+        query<{ id: string; txnDate: string }>(`SELECT "id", "txnDate" FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1 AND "investorId" = $2`, [orgId, found.id], tx),
       ]);
-      if (payouts.length > 0) {
-        await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_PAYOUT' AND "referenceId" = ANY($2::text[])`, [orgId, payouts.map((p) => p.id)], tx);
+      // Ensure NO associated account transaction falls inside a locked daily closing date
+      const payoutIds = payouts.map((p) => p.id);
+      const capIds = capTxns.map((c) => c.id);
+      const linkedTxnDates = await query<{ txnDate: string }>(
+        `SELECT DISTINCT "txnDate"::text AS "txnDate" FROM "AccountTransaction"
+         WHERE "organizationId" = $1
+           AND (("referenceType" = 'INVESTOR_PAYOUT' AND "referenceId" = ANY($2::text[]))
+             OR ("referenceType" = 'INVESTOR_CAPITAL' AND "referenceId" = ANY($3::text[])))`,
+        [orgId, payoutIds, capIds],
+        tx
+      );
+      for (const row of linkedTxnDates) {
+        await assertDateUnlocked(orgId, String(row.txnDate).slice(0, 10), true, tx);
       }
-      if (capTxns.length > 0) {
-        await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_CAPITAL' AND "referenceId" = ANY($2::text[])`, [orgId, capTxns.map((c) => c.id)], tx);
+      if (payoutIds.length > 0) {
+        await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_PAYOUT' AND "referenceId" = ANY($2::text[])`, [orgId, payoutIds], tx);
+      }
+      if (capIds.length > 0) {
+        await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_CAPITAL' AND "referenceId" = ANY($2::text[])`, [orgId, capIds], tx);
       }
       await query(`DELETE FROM "Investor" WHERE "id" = $1`, [found.id], tx);
       return found;
     });
     await audit({ orgId, actorId: req.authUser.id, action: "INVESTOR_DELETE", entityType: "INVESTOR", entityId: inv.id });
+    realtime.emitDashboardUpdated({ orgId, entityType: "INVESTOR", entityId: inv.id, action: "deleted" });
     return res.json({ ok: true, id: inv.id });
   })
 );
@@ -404,8 +427,26 @@ investorsRouter.post(
     await assertDateUnlocked(orgId, body.txnDate);
 
     const row = await withTransaction(async (tx) => {
-      const inv = await queryOne<{ id: string; name: string }>(`SELECT "id","name" FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId], tx);
+      await assertDateUnlocked(orgId, body.txnDate, true, tx);
+      const inv = await queryOne<{ id: string; name: string }>(
+        `SELECT "id","name" FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`,
+        [String(req.params.id), orgId],
+        tx
+      );
       if (!inv) throw notFound("Investor not found");
+      if (body.type === "CAPITAL_WITHDRAWAL") {
+        const capAgg = await queryOne<{ netCap: number }>(
+          `SELECT COALESCE(SUM(CASE WHEN "type" = 'CAPITAL_WITHDRAWAL' THEN -"amountPaisa" ELSE "amountPaisa" END), 0) AS "netCap"
+           FROM "InvestorCapitalTransaction"
+           WHERE "organizationId" = $1 AND "investorId" = $2`,
+          [orgId, inv.id],
+          tx
+        );
+        const currentCap = Number(capAgg?.netCap ?? 0);
+        if (amt > currentCap) {
+          throw new Error(`Withdrawal exceeds investor's current capital balance (৳${(currentCap / 100).toLocaleString("en-IN")})`);
+        }
+      }
       await requireOrgAccount(tx, orgId, body.accountId);
       const cid = newId();
       const created = await queryOne<any>(
@@ -425,6 +466,8 @@ investorsRouter.post(
       }
       return created;
     });
+    await audit({ orgId, actorId: req.authUser.id, action: "INVESTOR_CAPITAL_CREATE", entityType: "INVESTOR", entityId: row.investorId });
+    realtime.emitDashboardUpdated({ orgId, entityType: "INVESTOR", entityId: row.investorId, action: "updated" });
     return res.status(201).json({ ok: true, transaction: serialize(row) });
   })
 );
@@ -440,19 +483,29 @@ investorsRouter.post(
     const row = await withTransaction(async (tx) => {
       const inv = await queryOne<{ id: string }>(`SELECT "id" FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId], tx);
       if (!inv) throw notFound("Investor not found");
+      const nextAgr = await queryOne<{ effectiveFrom: string }>(
+        `SELECT "effectiveFrom"::text AS "effectiveFrom" FROM "InvestorPayoutAgreement"
+         WHERE "organizationId" = $1 AND "investorId" = $2 AND "effectiveFrom" > $3::date
+         ORDER BY "effectiveFrom" ASC LIMIT 1`,
+        [orgId, inv.id, body.effectiveFrom],
+        tx
+      );
+      const effectiveTo = nextAgr ? new Date(businessDate(String(nextAgr.effectiveFrom).slice(0, 10)).getTime() - 86400000).toISOString().slice(0, 10) : null;
       const prevEnd = new Date(effectiveFrom.getTime() - 86400000).toISOString().slice(0, 10);
       await query(
-        `UPDATE "InvestorPayoutAgreement" SET "effectiveTo" = $1::date WHERE "organizationId" = $2 AND "investorId" = $3 AND "effectiveTo" IS NULL AND "effectiveFrom" < $4::date`,
+        `UPDATE "InvestorPayoutAgreement" SET "effectiveTo" = $1::date WHERE "organizationId" = $2 AND "investorId" = $3 AND ("effectiveTo" IS NULL OR "effectiveTo" >= $4::date) AND "effectiveFrom" < $4::date`,
         [prevEnd, orgId, inv.id, body.effectiveFrom],
         tx
       );
       return queryOne(
-        `INSERT INTO "InvestorPayoutAgreement" ("id","organizationId","investorId","monthlyPaisa","effectiveFrom","reason","createdById")
-         VALUES ($1,$2,$3,$4,$5::date,$6,$7) RETURNING *`,
-        [newId(), orgId, inv.id, monthlyPaisa, body.effectiveFrom, body.reason ?? null, req.authUser.id],
+        `INSERT INTO "InvestorPayoutAgreement" ("id","organizationId","investorId","monthlyPaisa","effectiveFrom","effectiveTo","reason","createdById")
+         VALUES ($1,$2,$3,$4,$5::date,$6::date,$7,$8) RETURNING *`,
+        [newId(), orgId, inv.id, monthlyPaisa, body.effectiveFrom, effectiveTo, body.reason ?? null, req.authUser.id],
         tx
       );
     });
+    await audit({ orgId, actorId: req.authUser.id, action: "INVESTOR_AGREEMENT_CREATE", entityType: "INVESTOR", entityId: String(req.params.id) });
+    realtime.emitDashboardUpdated({ orgId, entityType: "INVESTOR", entityId: String(req.params.id), action: "updated" });
     return res.status(201).json({ ok: true, agreement: serialize(row) });
   })
 );
@@ -465,7 +518,10 @@ investorsRouter.post(
     const orgId = req.authUser.orgId;
     const amt = positivePaisa(data.paid, "Payout");
     const payDateStr = data.payDate ?? new Date().toISOString().slice(0, 10);
-    if (data.payDate) await assertDateUnlocked(orgId, data.payDate);
+    await assertDateUnlocked(orgId, payDateStr);
+    if (!data.accountId) {
+      throw new Error("Please select a Cash/Bank account to pay out the investor profit");
+    }
 
     const row = await withTransaction(async (tx) => {
       const investor = await queryOne<{ id: string; name: string }>(`SELECT "id","name" FROM "Investor" WHERE "id" = $1 AND "organizationId" = $2`, [data.investorId, orgId], tx);
@@ -535,12 +591,22 @@ investorsRouter.delete(
 
     const deleted = await withTransaction(async (tx) => {
       const existing = await queryOne<any>(
-        `SELECT * FROM "InvestorPayout" WHERE "id" = $1 AND "organizationId" = $2`,
+        `SELECT * FROM "InvestorPayout" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`,
         [payoutId, orgId],
         tx
       );
       if (!existing) throw notFound("Investor payout not found");
-      if (existing.payDate) await assertDateUnlocked(orgId, String(existing.payDate).slice(0, 10));
+      if (existing.payDate) await assertDateUnlocked(orgId, String(existing.payDate).slice(0, 10), true, tx);
+      // Check every installment's AccountTransaction date so no locked-date installment can be deleted
+      const instDates = await query<{ txnDate: string }>(
+        `SELECT DISTINCT "txnDate"::text AS "txnDate" FROM "AccountTransaction"
+         WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_PAYOUT' AND "referenceId" = $2`,
+        [orgId, existing.id],
+        tx
+      );
+      for (const d of instDates) {
+        await assertDateUnlocked(orgId, String(d.txnDate).slice(0, 10), true, tx);
+      }
       await query(
         `DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_PAYOUT' AND "referenceId" = $2`,
         [orgId, existing.id],
@@ -566,12 +632,23 @@ investorsRouter.delete(
 
     const deleted = await withTransaction(async (tx) => {
       const existing = await queryOne<any>(
-        `SELECT * FROM "InvestorCapitalTransaction" WHERE "id" = $1 AND "investorId" = $2 AND "organizationId" = $3`,
+        `SELECT * FROM "InvestorCapitalTransaction" WHERE "id" = $1 AND "investorId" = $2 AND "organizationId" = $3 FOR UPDATE`,
         [txnId, investorId, orgId],
         tx
       );
       if (!existing) throw notFound("Capital transaction not found");
-      await assertDateUnlocked(orgId, String(existing.txnDate).slice(0, 10));
+      await assertDateUnlocked(orgId, String(existing.txnDate).slice(0, 10), true, tx);
+      if (existing.type !== "CAPITAL_WITHDRAWAL") {
+        const capAgg = await queryOne<{ netCap: number }>(
+          `SELECT COALESCE(SUM(CASE WHEN "type" = 'CAPITAL_WITHDRAWAL' THEN -"amountPaisa" ELSE "amountPaisa" END), 0) AS "netCap"
+           FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1 AND "investorId" = $2 AND "id" <> $3`,
+          [orgId, investorId, existing.id],
+          tx
+        );
+        if (Number(capAgg?.netCap ?? 0) < 0) {
+          throw new Error("Cannot delete this capital deposit because capital withdrawals would exceed remaining balance");
+        }
+      }
       await query(
         `DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'INVESTOR_CAPITAL' AND "referenceId" = $2`,
         [orgId, existing.id],

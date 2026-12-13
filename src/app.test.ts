@@ -4,6 +4,7 @@ import { createApp } from "./app";
 import { signAccessToken, verifyAccessToken, signRefreshToken, verifyRefreshToken } from "./lib/jwt";
 import { businessDate, nonnegativePaisa, positivePaisa } from "./lib/guards";
 import { serialize } from "./lib/serialize";
+import { generatePaymentReceiptPdf, generateSalesInvoicePdf } from "./lib/pdf";
 
 describe("MillBooks Standalone Express Backend", () => {
   const app = createApp();
@@ -94,6 +95,55 @@ describe("MillBooks Standalone Express Backend", () => {
       .set("X-Confirm-Delete", "DELETE")
       .set("X-Admin-Password", "wrong-password");
     expect(wrongPw.status).toBe(403);
+
+    // Case-insensitive path guard prevents /api/v1/Expenses/... bypass
+    const mixedCaseBypass = await request(app)
+      .delete("/api/v1/Expenses/exp-1")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(mixedCaseBypass.status).toBe(400);
+    expect(mixedCaseBypass.body.code).toBe("CONFIRM_DELETE_REQUIRED");
+  });
+
+  it("generates valid PDF documents with Bengali Unicode text without crashing", async () => {
+    const invPdf = await generateSalesInvoicePdf({
+      org: { name: "Padma Agro Flour Mills", address: "Dhaka, Bangladesh", phone: "01700000000" },
+      sale: {
+        invoiceNo: "INV-2026-BN01",
+        invoiceDate: "2026-12-13",
+        status: "FINAL",
+        customerName: "বিসমিল্লাহ বেকারি",
+        customerPhone: "01711223344",
+        customerAddress: "ঢাকা-১২০৫",
+        subtotalPaisa: 3000000,
+        discountPaisa: 0,
+        totalPaisa: 3000000,
+        paidPaisa: 3000000,
+        duePaisa: 0,
+        notes: "ধন্যবাদ — নগদ পরিশোধিত",
+      },
+      items: [{ nameEn: "সুপার ময়দা (Super Maida)", code: "MAIDA_SUP", qty: 10, unitCode: "bag", baseKg: 500, ratePerKgPaisa: 6000, lineTotalPaisa: 3000000 }],
+    });
+    expect(invPdf.subarray(0, 5).toString("utf8")).toBe("%PDF-");
+    expect(invPdf.length).toBeGreaterThan(2000);
+
+    const rcptPdf = await generatePaymentReceiptPdf({
+      org: { name: "Padma Agro Flour Mills", address: "Dhaka, Bangladesh", phone: "01700000000" },
+      payment: {
+        id: "pay-bn-1",
+        payDate: "2026-12-13",
+        direction: "RECEIPT",
+        partyName: "হাজী সেলিম ট্রেডার্স",
+        partyCode: "CUST-009",
+        partyPhone: "01811223344",
+        method: "Cash",
+        amountPaisa: 12500000,
+        reference: "রশিদ-০১",
+        notes: "বকেয়া পরিশোধ",
+        allocations: [{ docNo: "INV-2026-BN01", amountPaisa: 12500000 }],
+      },
+    });
+    expect(rcptPdf.subarray(0, 5).toString("utf8")).toBe("%PDF-");
+    expect(rcptPdf.length).toBeGreaterThan(2000);
   });
 
   it("signs and verifies JWT tokens + validates guards & serialization", () => {

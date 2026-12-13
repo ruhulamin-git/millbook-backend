@@ -75,7 +75,8 @@ export function createApp() {
 
   const v1 = express.Router();
   v1.use((req, res, next) => {
-    if (req.method === "DELETE" && CONFIDENTIAL_DELETE_PREFIXES.some((prefix) => req.path.startsWith(prefix))) {
+    const normalizedPath = req.path.toLowerCase();
+    if (req.method === "DELETE" && CONFIDENTIAL_DELETE_PREFIXES.some((prefix) => normalizedPath.startsWith(prefix))) {
       return requireDeleteAuth(req, res, next);
     }
     return next();

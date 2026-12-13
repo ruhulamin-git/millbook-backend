@@ -9,20 +9,24 @@ const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).pad
 
 export async function buildDashboardData(orgId: string, user: { id: string; role: string }, opts?: { month?: string; fromDate?: string; toDate?: string }) {
   const dateFilter = getDateFilter(opts ?? {});
-  const now = dateFilter?.lte ?? new Date();
-  const monthStart = dateFilter?.gte ?? new Date(now.getFullYear(), now.getMonth(), 1);
-  const prevStart = new Date(monthStart.getFullYear(), monthStart.getMonth() - 1, 1);
-  const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
-  const from12m = new Date(now.getFullYear(), now.getMonth() - 11, 1);
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const dhakaNow = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const todayStr = dhakaNow.toISOString().slice(0, 10);
+  const nowStr = dateFilter?.lte ? dateFilter.lte.toISOString().slice(0, 10) : todayStr;
+  const monthStartStr = dateFilter?.gte
+    ? dateFilter.gte.toISOString().slice(0, 10)
+    : `${nowStr.slice(0, 7)}-01`;
+  const [nowY, nowM, nowD] = nowStr.split("-").map(Number);
+  const [msY, msM] = monthStartStr.split("-").map(Number);
+  const now = new Date(Date.UTC(nowY, nowM - 1, nowD, 12, 0, 0));
+  const prevStartDate = new Date(Date.UTC(msY, msM - 2, 1));
+  const prevEndDate = new Date(Date.UTC(msY, msM - 1, 0));
+  const endOfMonth = new Date(Date.UTC(nowY, nowM, 0, 23, 59, 59));
+  const from12m = new Date(Date.UTC(nowY, nowM - 12, 1));
   const d14Ago = new Date(now.getTime() - 14 * 86400000);
 
-  const localDate = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const nowStr = localDate(now);
-  const monthStartStr = localDate(monthStart);
-  const prevStartStr = localDate(prevStart);
-  const from12mStr = localDate(from12m);
-  const todayStr = localDate(todayStart);
+  const prevStartStr = prevStartDate.toISOString().slice(0, 10);
+  const prevEndStr = prevEndDate.toISOString().slice(0, 10);
+  const from12mStr = from12m.toISOString().slice(0, 10);
 
   const [
     salesMonth,
@@ -97,7 +101,26 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
     ),
     query<any>(`SELECT * FROM "ProductionBatch" WHERE "organizationId" = $1 ORDER BY "batchDate" DESC LIMIT 7`, [orgId]),
     queryOne<{ duePaisa: number; cnt: number }>(
-      `SELECT COALESCE(SUM("duePaisa"),0) AS "duePaisa", COUNT(*)::int AS cnt FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "duePaisa" > 0`,
+      `SELECT COALESCE(SUM(GREATEST(0,
+                (CASE WHEN p."openingIsPayable" = false THEN COALESCE(p."openingPaisa", 0) ELSE 0 END)
+                + COALESCE(sd."due", 0)
+                - COALESCE(ur."unalloc", 0)
+                - COALESCE(ret."credit", 0)
+              )), 0) AS "duePaisa",
+              COUNT(*) FILTER (WHERE (CASE WHEN p."openingIsPayable" = false THEN COALESCE(p."openingPaisa", 0) ELSE 0 END) + COALESCE(sd."due", 0) - COALESCE(ur."unalloc", 0) - COALESCE(ret."credit", 0) > 0)::int AS cnt
+       FROM "Party" p
+       LEFT JOIN (SELECT "customerId", SUM("duePaisa") AS "due" FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "customerId") sd ON sd."customerId" = p."id"
+       LEFT JOIN (
+         SELECT pay."partyId", SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."alloc", 0))) AS "unalloc"
+         FROM "Payment" pay LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "alloc" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+         WHERE pay."organizationId" = $1 AND pay."direction" = 'RECEIPT' GROUP BY pay."partyId"
+       ) ur ON ur."partyId" = p."id"
+       LEFT JOIN (
+         SELECT sr."customerId", SUM(GREATEST(0, sr."amountPaisa" - COALESCE(rt."ref", 0))) AS "credit"
+         FROM "SalesReturn" sr LEFT JOIN (SELECT "referenceId", SUM("amountPaisa") AS "ref" FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'SALES_RETURN' AND "direction" = -1 GROUP BY "referenceId") rt ON rt."referenceId" = sr."id"
+         WHERE sr."organizationId" = $1 AND sr."saleId" IS NULL AND sr."customerId" IS NOT NULL GROUP BY sr."customerId"
+       ) ret ON ret."customerId" = p."id"
+       WHERE p."organizationId" = $1 AND p."type" IN ('CUSTOMER', 'BOTH')`,
       [orgId]
     ),
     query<{ invoiceDate: string; duePaisa: number; customerName: string }>(
@@ -105,8 +128,8 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
        WHERE s."organizationId" = $1 AND s."status" = 'FINAL' AND s."duePaisa" > 0 ORDER BY s."duePaisa" DESC LIMIT 50`,
       [orgId]
     ),
-    query<{ duePaisa: number; investorName: string }>(
-      `SELECT p."duePaisa", i."name" AS "investorName" FROM "InvestorPayout" p JOIN "Investor" i ON i."id" = p."investorId"
+    query<{ duePaisa: number; paidPaisa: number; investorName: string }>(
+      `SELECT p."duePaisa", p."paidPaisa", i."name" AS "investorName" FROM "InvestorPayout" p JOIN "Investor" i ON i."id" = p."investorId"
        WHERE p."organizationId" = $1 AND i."status" = 'ACTIVE' AND p."status" IN ('DUE','PARTIAL','OVERDUE')`,
       [orgId]
     ),
@@ -117,15 +140,27 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
     queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Alert" WHERE "organizationId" = $1 AND "status" = 'OPEN' AND "severity" = 'CRITICAL'`, [orgId]),
     queryOne<{ status: string }>(`SELECT "status" FROM "DailyClosing" WHERE "organizationId" = $1 AND "businessDate" >= $2::date ORDER BY "businessDate" DESC LIMIT 1`, [orgId, todayStr]),
     queryOne<{ duePaisa: number; unpaidCount: number }>(
-      `SELECT COALESCE(SUM("duePaisa"),0) AS "duePaisa", COUNT(*) FILTER (WHERE "duePaisa" > 0)::int AS "unpaidCount"
-       FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL'`,
+      `SELECT COALESCE(SUM(GREATEST(0,
+                (CASE WHEN p."openingIsPayable" = true THEN COALESCE(p."openingPaisa", 0) ELSE 0 END)
+                + COALESCE(pd."due", 0)
+                - COALESCE(up."unalloc", 0)
+              )), 0) AS "duePaisa",
+              COUNT(*) FILTER (WHERE (CASE WHEN p."openingIsPayable" = true THEN COALESCE(p."openingPaisa", 0) ELSE 0 END) + COALESCE(pd."due", 0) - COALESCE(up."unalloc", 0) > 0)::int AS "unpaidCount"
+       FROM "Party" p
+       LEFT JOIN (SELECT "supplierId", SUM("duePaisa") AS "due" FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "supplierId") pd ON pd."supplierId" = p."id"
+       LEFT JOIN (
+         SELECT pay."partyId", SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."alloc", 0))) AS "unalloc"
+         FROM "Payment" pay LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "alloc" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+         WHERE pay."organizationId" = $1 AND pay."direction" = 'PAYMENT' GROUP BY pay."partyId"
+       ) up ON up."partyId" = p."id"
+       WHERE p."organizationId" = $1 AND p."type" IN ('SUPPLIER', 'BOTH')`,
       [orgId]
     ),
     queryOne<{ wheatKg: number; totalOutputKg: number; cnt: number; avgYield: number }>(
       `SELECT COALESCE(SUM("wheatKg"),0) AS "wheatKg", COALESCE(SUM("totalOutputKg"),0) AS "totalOutputKg",
               COUNT(*)::int AS cnt, COALESCE(AVG("extractionPct"),0) AS "avgYield"
-       FROM "ProductionBatch" WHERE "organizationId" = $1 AND "batchDate" >= $2::date`,
-      [orgId, monthStartStr]
+       FROM "ProductionBatch" WHERE "organizationId" = $1 AND "batchDate" >= $2::date AND "batchDate" <= $3::date`,
+      [orgId, monthStartStr, nowStr]
     ),
     query<any>(
       `SELECT a.* FROM "InvestorPayoutAgreement" a JOIN "Investor" i ON i."id" = a."investorId"
@@ -147,32 +182,36 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
        WHERE e."organizationId" = $1 AND e."expenseDate" >= $2::date`,
       [orgId, from12mStr]
     ),
-    query<any>(`SELECT s."id", s."invoiceNo", s."totalPaisa", s."duePaisa", s."createdAt", c."name" AS "customerName" FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId" WHERE s."organizationId" = $1 ORDER BY s."createdAt" DESC LIMIT 6`, [orgId]),
-    query<any>(`SELECT p."id", p."refNumber", p."totalPaisa", p."duePaisa", p."createdAt", s."name" AS "supplierName" FROM "Purchase" p JOIN "Party" s ON s."id" = p."supplierId" WHERE p."organizationId" = $1 ORDER BY p."createdAt" DESC LIMIT 5`, [orgId]),
+    query<any>(`SELECT s."id", s."invoiceNo", s."status", s."totalPaisa", s."duePaisa", s."createdAt", c."name" AS "customerName" FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId" WHERE s."organizationId" = $1 ORDER BY s."createdAt" DESC LIMIT 6`, [orgId]),
+    query<any>(`SELECT p."id", p."refNumber", p."status", p."totalPaisa", p."duePaisa", p."createdAt", s."name" AS "supplierName" FROM "Purchase" p JOIN "Party" s ON s."id" = p."supplierId" WHERE p."organizationId" = $1 ORDER BY p."createdAt" DESC LIMIT 5`, [orgId]),
     query<any>(`SELECT e."id", e."description", e."amountPaisa", e."createdAt", c."name" AS "catName" FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId" WHERE e."organizationId" = $1 ORDER BY e."createdAt" DESC LIMIT 5`, [orgId]),
     query<any>(`SELECT p."id", p."direction", p."reference", p."amountPaisa", p."createdAt", pt."name" AS "partyName" FROM "Payment" p JOIN "Party" pt ON pt."id" = p."partyId" WHERE p."organizationId" = $1 ORDER BY p."createdAt" DESC LIMIT 5`, [orgId]),
     query<any>(`SELECT * FROM "DailyClosing" WHERE "organizationId" = $1 AND "status" = 'SUBMITTED' ORDER BY "businessDate" DESC LIMIT 5`, [orgId]),
     query<any>(`SELECT * FROM "CorrectionRequest" WHERE "organizationId" = $1 AND "status" = 'PENDING' ORDER BY "requestDate" DESC LIMIT 5`, [orgId]),
     query<any>(`SELECT * FROM "StockTake" WHERE "organizationId" = $1 AND "status" = 'PENDING' ORDER BY "takeDate" DESC LIMIT 5`, [orgId]),
     query<any>(`SELECT * FROM "Alert" WHERE "organizationId" = $1 AND "status" = 'OPEN' ORDER BY "createdAt" DESC LIMIT 6`, [orgId]),
-    queryOne<{ totalPaisa: number; cnt: number }>(
-      `SELECT COALESCE(SUM("totalPaisa"),0) AS "totalPaisa", COUNT(*)::int AS cnt FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "invoiceDate" >= $2::date`,
+    queryOne<{ totalPaisa: number; paidPaisa: number; cnt: number }>(
+      `SELECT COALESCE(SUM("totalPaisa"),0) AS "totalPaisa", COALESCE(SUM("paidPaisa"),0) AS "paidPaisa", COUNT(*)::int AS cnt
+       FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "invoiceDate" = $2::date`,
       [orgId, todayStr]
     ),
     queryOne<{ amountPaisa: number }>(
-      `SELECT COALESCE(SUM("amountPaisa"),0) AS "amountPaisa" FROM "Payment" WHERE "organizationId" = $1 AND "direction" = 'RECEIPT' AND "payDate" >= $2::date`,
+      `SELECT COALESCE(SUM("amountPaisa"),0) AS "amountPaisa" FROM "Payment" WHERE "organizationId" = $1 AND "direction" = 'RECEIPT' AND "payDate" = $2::date`,
       [orgId, todayStr]
     ),
   ]);
 
-  const pnl = await buildPnlReport(orgId, { preset: "custom", opts: { from: monthStartStr, to: nowStr } }, false).catch(() => null);
+  const [pnl, prevPnl] = await Promise.all([
+    buildPnlReport(orgId, { preset: "custom", opts: { from: monthStartStr, to: nowStr } }, false).catch(() => null),
+    buildPnlReport(orgId, { preset: "custom", opts: { from: prevStartStr, to: prevEndStr } }, false).catch(() => null),
+  ]);
 
   const revenue = pnl ? pnl.statement.revenue.netSales : Number(salesMonth?.totalPaisa ?? 0);
   const cogs = pnl ? pnl.statement.cogs.cogs : Number(salesMonth?.cogsPaisa ?? 0);
   const expenses = pnl ? pnl.statement.operatingExpenses.total : expensesMonth.reduce((a, e) => a + Number(e.amountPaisa), 0);
   const net = pnl ? pnl.statement.netProfit : revenue - cogs - expenses;
-  const revenuePrev = Number(salesPrev?.totalPaisa ?? 0);
-  const netPrev = revenuePrev - Number(salesPrev?.cogsPaisa ?? 0);
+  const revenuePrev = prevPnl ? prevPnl.statement.revenue.netSales : Number(salesPrev?.totalPaisa ?? 0);
+  const netPrev = prevPnl ? prevPnl.statement.netProfit : revenuePrev - Number(salesPrev?.cogsPaisa ?? 0);
 
   let cashBank = 0, cash = 0, bank = 0;
   for (const a of accountBalances) {
@@ -234,7 +273,11 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
     extractionMax: parseFloat(getSetting("EXTRACTION_MAX", "78")),
     closingSubmittedToday: closingToday?.status === "SUBMITTED" || closingToday?.status === "APPROVED",
     upcomingPayout: payoutsDue[0]
-      ? { investor: payoutsDue[0].investorName, amountPaisa: Number(payoutsDue[0].duePaisa), dueInDays: Math.max(0, Math.ceil((endOfMonth.getTime() - now.getTime()) / 86400000)) }
+      ? {
+          investor: payoutsDue[0].investorName,
+          amountPaisa: Math.max(0, Number(payoutsDue[0].duePaisa) - Number(payoutsDue[0].paidPaisa ?? 0)),
+          dueInDays: Math.max(0, Math.ceil((endOfMonth.getTime() - now.getTime()) / 86400000)),
+        }
       : undefined,
     criticalAlerts,
     unpaidPurchases: { count: unpaidPurchasesCount, amountPaisa: payables },
@@ -248,7 +291,7 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
     revenue,
     wheatCost,
     wagesElectricity,
-    transportOther: expenses - wagesElectricity,
+    transportOther: Math.max(0, expenses - wagesElectricity),
     investorPayouts: payoutsPaidMonth.length > 0 ? payoutsPaidMonth.reduce((a, p) => a + Number(p.paidPaisa), 0) : activeMonthly,
   });
 
@@ -298,8 +341,26 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
   }
 
   const activity = [
-    ...recentSales.map((s) => ({ id: s.id, kind: "Sale", href: `/sales/${String(s.invoiceNo || s.id).toLowerCase()}`, ref: s.invoiceNo, party: s.customerName, amountPaisa: Number(s.totalPaisa), status: Number(s.duePaisa) === 0 ? "Paid" : "Due", at: new Date(s.createdAt).toISOString() })),
-    ...recentPurchases.map((p) => ({ id: p.id, kind: "Purchase", href: "/purchases", ref: p.refNumber ?? p.id.slice(0, 6), party: p.supplierName, amountPaisa: Number(p.totalPaisa), status: Number(p.duePaisa) === 0 ? "Paid" : "Due", at: new Date(p.createdAt).toISOString() })),
+    ...recentSales.map((s) => ({
+      id: s.id,
+      kind: "Sale",
+      href: `/sales/${String(s.invoiceNo || s.id).toLowerCase()}`,
+      ref: s.invoiceNo,
+      party: s.customerName,
+      amountPaisa: Number(s.totalPaisa),
+      status: s.status === "VOID" ? "Void" : Number(s.duePaisa) === 0 ? "Paid" : "Due",
+      at: new Date(s.createdAt).toISOString(),
+    })),
+    ...recentPurchases.map((p) => ({
+      id: p.id,
+      kind: "Purchase",
+      href: `/purchases/${encodeURIComponent(p.id)}`,
+      ref: p.refNumber ?? p.id.slice(0, 6),
+      party: p.supplierName,
+      amountPaisa: Number(p.totalPaisa),
+      status: p.status === "VOID" ? "Void" : Number(p.duePaisa) === 0 ? "Paid" : "Due",
+      at: new Date(p.createdAt).toISOString(),
+    })),
     ...recentExpenses.map((e) => ({ id: e.id, kind: "Expense", href: "/expenses", ref: e.catName, party: e.description, amountPaisa: Number(e.amountPaisa), status: "Logged", at: new Date(e.createdAt).toISOString() })),
     ...recentPayments.map((p) => ({ id: p.id, kind: p.direction === "RECEIPT" ? "Receipt" : "Payment", href: "/payments", ref: p.reference ?? p.id.slice(0, 6), party: p.partyName, amountPaisa: Number(p.amountPaisa), status: p.direction, at: new Date(p.createdAt).toISOString() })),
   ]
@@ -309,7 +370,7 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
   const approvalQueue = [
     ...pendingClosings.map((c) => ({ id: c.id, kind: "CLOSING" as const, title: `Daily Closing (${String(c.businessDate).slice(0, 10)})`, subtitle: `Variance: ৳${(Number(c.variancePaisa) / 100).toLocaleString()}`, status: "Pending", href: "/closing" })),
     ...pendingCorrections.map((c) => ({ id: c.id, kind: "CORRECTION" as const, title: `${c.entityType} Correction`, subtitle: c.reason, status: "Pending", href: "/corrections" })),
-    ...pendingStockTakes.map((s) => ({ id: s.id, kind: "STOCKTAKE" as const, title: `Stock Take (${String(s.takeDate).slice(0, 10)})`, subtitle: s.reason ?? "Physical verification", status: "Pending", href: "/stock?tab=stocktakes" })),
+    ...pendingStockTakes.map((s) => ({ id: s.id, kind: "STOCKTAKE" as const, title: `Stock Take (${String(s.takeDate).slice(0, 10)})`, subtitle: s.reason ?? "Physical verification", status: "Pending", href: `/stock/stocktakes/${encodeURIComponent(s.id)}` })),
     ...openAlertsList.map((a) => ({ id: a.id, kind: "ALERT" as const, title: a.title, subtitle: a.message, status: a.severity === "CRITICAL" ? "Critical" : "Warning", href: "/alerts" })),
   ].slice(0, 6);
 
@@ -341,7 +402,7 @@ export async function buildDashboardData(orgId: string, user: { id: string; role
     today: {
       salesPaisa: Number(todaySalesAgg?.totalPaisa ?? 0),
       salesCount: Number(todaySalesAgg?.cnt ?? 0),
-      receiptsPaisa: Number(todayReceipts?.amountPaisa ?? 0),
+      receiptsPaisa: Number(todayReceipts?.amountPaisa ?? 0) + Number(todaySalesAgg?.paidPaisa ?? 0),
       closingStatus: closingToday?.status ?? "OPEN",
     },
     production: {

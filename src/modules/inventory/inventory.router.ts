@@ -9,7 +9,7 @@ import { audit, notifyOwner } from "../../lib/audit";
 import { asyncHandler, notFound } from "../../lib/errors";
 import { assertDateUnlocked, businessDate, requireOrgProducts } from "../../lib/guards";
 import { getDateFilter } from "../../domain/date-filter";
-import { writeMovement } from "../../lib/inventory";
+import { computeIssueCost, writeMovement } from "../../lib/inventory";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requirePermission, requirePermissionKey } from "../../middleware/auth";
@@ -232,6 +232,7 @@ inventoryRouter.post(
     });
     await audit({ orgId, actorId: req.authUser.id, action: "STOCK_OPENING", entityType: "STOCK", entityId: openingRef });
     realtime.emitStockUpdated({ orgId, productIds, reason: "OPENING" });
+    realtime.emitDashboardUpdated({ orgId, entityType: "STOCK", entityId: openingRef, action: "updated" });
     return res.status(201).json({ ok: true, openingRef, count: productIds.length });
   })
 );
@@ -254,22 +255,31 @@ inventoryRouter.post(
         tx
       );
       const avail = bal ? Number(bal.qtyBaseKg) : 0;
-      const avg = bal && avail > 0 ? Math.round(Number(bal.valuePaisa) / avail) : Number(product.defaultRatePaisa);
+      const val = bal ? Number(bal.valuePaisa) : 0;
       let signed = data.direction === "out" ? -Math.abs(data.qty) : Math.abs(data.qty);
       if (data.adjustKind === "OTHER_IN") signed = Math.abs(data.qty);
       else if (data.adjustKind === "DAMAGE" || data.adjustKind === "WASTAGE" || data.adjustKind === "OTHER_OUT") signed = -Math.abs(data.qty);
-      if (signed < 0 && avail + signed < 0 && policy === "BLOCK") throw new Error(`Insufficient stock (have ${avail} kg)`);
+      if (signed < 0 && avail + signed < -1e-9 && policy === "BLOCK") throw new Error(`Insufficient stock (have ${avail} kg)`);
+
+      let avg = bal && avail > 0 ? Math.round(val / avail) : Number(product.defaultRatePaisa);
+      let exactTotal: number | undefined;
+      if (signed < 0 && avail > 0) {
+        const issue = computeIssueCost(avail, val, Math.abs(signed));
+        avg = issue.unitCostPaisa;
+        exactTotal = -issue.totalCostPaisa;
+      }
 
       await writeMovement(tx, {
         orgId,
         productId: data.productId,
         qtyBaseKg: signed,
         unitCostPaisa: avg,
+        totalCostPaisa: exactTotal,
         type: data.adjustKind,
         referenceType: data.adjustKind,
         referenceId: data.reason,
         createdById: req.authUser.id,
-        moveDate: new Date(data.date),
+        moveDate: businessDate(data.date),
         allowNegative: policy !== "BLOCK",
       });
       return { ok: true, signedQty: signed, availAfter: Math.round((avail + signed) * 1000) / 1000 };
@@ -277,6 +287,7 @@ inventoryRouter.post(
 
     await audit({ orgId, actorId: req.authUser.id, action: `STOCK_${data.adjustKind}`, entityType: "PRODUCT", entityId: data.productId, reason: data.reason });
     realtime.emitStockUpdated({ orgId, productIds: [data.productId], reason: data.adjustKind });
+    realtime.emitDashboardUpdated({ orgId, entityType: "STOCK", entityId: data.productId, action: "updated" });
     return res.json(out);
   })
 );
@@ -357,11 +368,17 @@ inventoryRouter.get(
 
 inventoryRouter.post(
   "/stocktakes",
-  requirePermission(canMutate),
+  requirePermissionKey([PERMISSION_KEYS.STOCKTAKE_CREATE, PERMISSION_KEYS.STOCKTAKE_APPROVE]),
   asyncHandler(async (req, res) => {
     const data = readInput(stockTakeSchema, req.body);
     const orgId = req.authUser.orgId;
     businessDate(data.takeDate);
+    await assertDateUnlocked(orgId, data.takeDate);
+    const seen = new Set<string>();
+    for (const it of data.items) {
+      if (seen.has(it.productId)) throw new Error("Duplicate product in stock take count");
+      seen.add(it.productId);
+    }
     const createdAlerts: Array<{ id: string; type: string; severity: "INFO" | "WARNING" | "CRITICAL"; title: string; message: string }> = [];
 
     const take = await withTransaction(async (tx) => {
@@ -374,13 +391,16 @@ inventoryRouter.post(
         tx
       );
       for (const it of data.items) {
-        const bal = await queryOne<{ qtyBaseKg: number; valuePaisa: number }>(
-          `SELECT "qtyBaseKg","valuePaisa" FROM "InventoryBalance" WHERE "organizationId" = $1 AND "productId" = $2`,
-          [orgId, it.productId],
-          tx
-        );
+        const [bal, prod] = await Promise.all([
+          queryOne<{ qtyBaseKg: number; valuePaisa: number }>(
+            `SELECT "qtyBaseKg","valuePaisa" FROM "InventoryBalance" WHERE "organizationId" = $1 AND "productId" = $2`,
+            [orgId, it.productId],
+            tx
+          ),
+          queryOne<{ defaultRatePaisa: number }>(`SELECT "defaultRatePaisa" FROM "Product" WHERE "id" = $1`, [it.productId], tx),
+        ]);
         const expected = bal ? Number(bal.qtyBaseKg) : 0;
-        const avg = bal && expected > 0 ? Math.round(Number(bal.valuePaisa) / expected) : 0;
+        const avg = bal && expected > 0 ? Math.round(Number(bal.valuePaisa) / expected) : Number(prod?.defaultRatePaisa ?? 0);
         const variance = Math.round((it.physicalKg - expected) * 1000) / 1000;
         const pct = expected > 0 ? Math.round((variance / expected) * 100 * 1000) / 1000 : 0;
         await query(
@@ -402,6 +422,7 @@ inventoryRouter.post(
       return created;
     });
 
+    await audit({ orgId, actorId: req.authUser.id, action: "STOCKTAKE_CREATE", entityType: "STOCKTAKE", entityId: take.id });
     await notifyOwner(orgId, "Stock take pending approval", `Stock count submitted for ${data.takeDate}`);
     realtime.emitApprovalPending({ orgId, kind: "STOCKTAKE", entityId: take.id, status: "PENDING", actorName: req.authUser.name });
     for (const a of createdAlerts) realtime.emitAlertCreated({ orgId, alertId: a.id, type: a.type, severity: a.severity, title: a.title, message: a.message });
@@ -415,24 +436,64 @@ inventoryRouter.post(
   asyncHandler(async (req, res) => {
     const orgId = req.authUser.orgId;
     const { updated, productIds } = await withTransaction(async (tx) => {
-      const take = await queryOne<any>(`SELECT * FROM "StockTake" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId], tx);
+      const take = await queryOne<any>(
+        `SELECT * FROM "StockTake" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`,
+        [String(req.params.id), orgId],
+        tx
+      );
       if (!take) throw notFound("Stock take not found");
       if (take.status !== "PENDING") throw new Error("Already processed");
-      await assertDateUnlocked(orgId, String(take.takeDate).slice(0, 10));
+      await assertDateUnlocked(orgId, String(take.takeDate).slice(0, 10), true, tx);
       const items = await query<any>(`SELECT * FROM "StockTakeItem" WHERE "stockTakeId" = $1`, [take.id], tx);
       const pids: string[] = [];
+      const takeMoveDate = businessDate(String(take.takeDate).slice(0, 10));
       for (const it of items) {
-        if (Number(it.varianceKg) === 0) continue;
+        // Re-read live balance inside transaction so stock movements since submission never create stale variance
+        const [bal, prod] = await Promise.all([
+          queryOne<{ qtyBaseKg: number; valuePaisa: number }>(
+            `SELECT "qtyBaseKg","valuePaisa" FROM "InventoryBalance" WHERE "organizationId" = $1 AND "productId" = $2 FOR UPDATE`,
+            [orgId, it.productId],
+            tx
+          ),
+          queryOne<{ defaultRatePaisa: number }>(`SELECT "defaultRatePaisa" FROM "Product" WHERE "id" = $1`, [it.productId], tx),
+        ]);
+        const liveExpected = bal ? Number(bal.qtyBaseKg) : 0;
+        const liveVal = bal ? Number(bal.valuePaisa) : 0;
+        const physicalKg = Number(it.physicalKg);
+        const liveVariance = Math.round((physicalKg - liveExpected) * 1000) / 1000;
+        const livePct = liveExpected > 0 ? Math.round((liveVariance / liveExpected) * 100 * 1000) / 1000 : 0;
+
+        let unitCost = Number(it.unitCostPaisa ?? 0);
+        let exactTotalPaisa: number;
+        if (liveVariance < 0 && liveExpected > 0) {
+          const issue = computeIssueCost(liveExpected, liveVal, Math.abs(liveVariance));
+          unitCost = issue.unitCostPaisa;
+          exactTotalPaisa = -issue.totalCostPaisa;
+        } else {
+          unitCost = liveExpected > 0 ? Math.round(liveVal / liveExpected) : unitCost > 0 ? unitCost : Number(prod?.defaultRatePaisa ?? 0);
+          exactTotalPaisa = Math.round(liveVariance * unitCost);
+        }
+
+        await query(
+          `UPDATE "StockTakeItem"
+           SET "expectedKg" = $1, "varianceKg" = $2, "variancePct" = $3, "unitCostPaisa" = $4, "variancePaisa" = $5
+           WHERE "id" = $6`,
+          [liveExpected, liveVariance, livePct, unitCost, exactTotalPaisa, it.id],
+          tx
+        );
+
+        if (liveVariance === 0) continue;
         await writeMovement(tx, {
           orgId,
           productId: it.productId,
-          qtyBaseKg: Number(it.varianceKg),
-          unitCostPaisa: Number(it.unitCostPaisa),
+          qtyBaseKg: liveVariance,
+          unitCostPaisa: unitCost,
+          totalCostPaisa: exactTotalPaisa,
           type: "STOCK_ADJUSTMENT",
           referenceType: "STOCKTAKE",
           referenceId: take.id,
           createdById: req.authUser.id,
-          moveDate: new Date(take.takeDate),
+          moveDate: takeMoveDate,
         });
         pids.push(it.productId);
       }
@@ -446,6 +507,33 @@ inventoryRouter.post(
     await audit({ orgId, actorId: req.authUser.id, action: "STOCKTAKE_APPROVE", entityType: "STOCKTAKE", entityId: updated.id });
     realtime.emitApprovalDecided({ orgId, kind: "STOCKTAKE", entityId: updated.id, status: "APPROVED", actorName: req.authUser.name });
     if (productIds.length) realtime.emitStockUpdated({ orgId, productIds, reason: "STOCKTAKE_APPROVE" });
+    realtime.emitDashboardUpdated({ orgId, entityType: "STOCKTAKE", entityId: updated.id, action: "updated" });
+    return res.json({ ok: true, stockTake: serialize(updated) });
+  })
+);
+
+inventoryRouter.post(
+  "/stocktakes/:id/reject",
+  requirePermission(canApproveStockTake, "Owner only"),
+  asyncHandler(async (req, res) => {
+    const orgId = req.authUser.orgId;
+    const reason = String((req.body as { reason?: string })?.reason ?? "").trim() || "Rejected by Owner";
+    const updated = await withTransaction(async (tx) => {
+      const take = await queryOne<any>(
+        `SELECT * FROM "StockTake" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`,
+        [String(req.params.id), orgId],
+        tx
+      );
+      if (!take) throw notFound("Stock take not found");
+      if (take.status !== "PENDING") throw new Error("Only pending stock takes can be rejected");
+      return queryOne<any>(
+        `UPDATE "StockTake" SET "status" = 'REJECTED', "approvedById" = $1, "reason" = $2 WHERE "id" = $3 RETURNING *`,
+        [req.authUser.id, [take.reason, `REJECTED: ${reason}`].filter(Boolean).join(" | "), take.id],
+        tx
+      );
+    });
+    await audit({ orgId, actorId: req.authUser.id, action: "STOCKTAKE_REJECT", entityType: "STOCKTAKE", entityId: updated.id, reason });
+    realtime.emitApprovalDecided({ orgId, kind: "STOCKTAKE", entityId: updated.id, status: "REJECTED", actorName: req.authUser.name, summary: reason });
     return res.json({ ok: true, stockTake: serialize(updated) });
   })
 );

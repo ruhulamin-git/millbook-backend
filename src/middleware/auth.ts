@@ -153,23 +153,7 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
       next();
     })
     .catch(() => {
-      const permissions = viewingAs
-        ? [...DEFAULT_MANAGER_PERMISSIONS]
-        : resolveDefaultPermissionsForLegacyRole(effectiveRole);
-      req.authUser = {
-        id: payload.sub,
-        orgId: payload.orgId,
-        role: effectiveRole,
-        realRole,
-        viewingAs,
-        boardView: payload.boardView,
-        name: payload.name,
-        email: payload.email,
-        customRoleId: null,
-        customRoleName: effectiveRole === "OWNER" ? "Owner" : "Manager",
-        permissions,
-      };
-      next();
+      return next(new AppError("Authentication verification unavailable. Please retry.", 503, "AUTH_DB_UNAVAILABLE"));
     });
 }
 

@@ -596,8 +596,10 @@ runInTransaction('MillBooks Migration', async (client) => {
       "idempotencyKey" TEXT UNIQUE,
       "createdById" TEXT,
       "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE ("organizationId", "batchNo")
     );
+    ALTER TABLE "ProductionBatch" ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
     CREATE INDEX IF NOT EXISTS "ProductionBatch_org_date_idx" ON "ProductionBatch"("organizationId", "batchDate");
   `);
 

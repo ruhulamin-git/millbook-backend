@@ -20,6 +20,16 @@ export interface PnlPeriodQuery {
 }
 
 export function previousPeriod(p: PeriodDef): PeriodDef {
+  // Align full calendar-month ranges cleanly (e.g. Apr 1–30 → Mar 1–31 instead of Mar 2–31)
+  if (p.start.getDate() === 1) {
+    const start = new Date(p.start.getFullYear(), p.start.getMonth() - 1, 1, 0, 0, 0, 0);
+    const endOfStartMonth = new Date(p.start.getFullYear(), p.start.getMonth() + 1, 0).getDate();
+    const end =
+      p.end.getDate() >= endOfStartMonth
+        ? new Date(start.getFullYear(), start.getMonth() + 1, 0, 23, 59, 59, 999)
+        : new Date(start.getFullYear(), start.getMonth(), Math.min(p.end.getDate(), new Date(start.getFullYear(), start.getMonth() + 1, 0).getDate()), 23, 59, 59, 999);
+    return { start, end, label: "Previous period" };
+  }
   const lenMs = p.end.getTime() - p.start.getTime() + 1;
   const end = new Date(p.start.getTime() - 1);
   const start = new Date(end.getTime() - lenMs + 1);
@@ -100,8 +110,16 @@ export async function buildPnlInput(orgId: string, period: PeriodDef): Promise<P
         [orgId, endStr]
       ),
       queryOne<{ sumCost: number }>(
-        `SELECT COALESCE(SUM("totalCostPaisa"), 0) AS "sumCost" FROM "InventoryMovement"
-         WHERE "organizationId" = $1 AND "type" = 'RETURN_IN'
+        `SELECT COALESCE(SUM(
+                  CASE
+                    WHEN "type" = 'RETURN_IN' THEN "totalCostPaisa"
+                    WHEN "type" = 'REVERSAL' AND "referenceType" = 'SALES_RETURN_DELETE' THEN "totalCostPaisa"
+                    ELSE 0
+                  END
+                ), 0) AS "sumCost"
+         FROM "InventoryMovement"
+         WHERE "organizationId" = $1
+           AND ("type" = 'RETURN_IN' OR ("type" = 'REVERSAL' AND "referenceType" = 'SALES_RETURN_DELETE'))
            AND "moveDate"::date >= $2::date AND "moveDate"::date <= $3::date`,
         [orgId, startStr, endStr]
       ),
@@ -253,11 +271,41 @@ export async function buildPnlReport(
       [orgId]
     ),
     queryOne<{ total: number }>(
-      `SELECT COALESCE(SUM("duePaisa"), 0) AS total FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL'`,
+      `SELECT COALESCE(SUM(GREATEST(0,
+                (CASE WHEN p."openingIsPayable" = false THEN COALESCE(p."openingPaisa", 0) ELSE 0 END)
+                + COALESCE(sd."due", 0)
+                - COALESCE(ur."unalloc", 0)
+                - COALESCE(ret."credit", 0)
+              )), 0) AS total
+       FROM "Party" p
+       LEFT JOIN (SELECT "customerId", SUM("duePaisa") AS "due" FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "customerId") sd ON sd."customerId" = p."id"
+       LEFT JOIN (
+         SELECT pay."partyId", SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."alloc", 0))) AS "unalloc"
+         FROM "Payment" pay LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "alloc" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+         WHERE pay."organizationId" = $1 AND pay."direction" = 'RECEIPT' GROUP BY pay."partyId"
+       ) ur ON ur."partyId" = p."id"
+       LEFT JOIN (
+         SELECT sr."customerId", SUM(GREATEST(0, sr."amountPaisa" - COALESCE(rt."ref", 0))) AS "credit"
+         FROM "SalesReturn" sr LEFT JOIN (SELECT "referenceId", SUM("amountPaisa") AS "ref" FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'SALES_RETURN' AND "direction" = -1 GROUP BY "referenceId") rt ON rt."referenceId" = sr."id"
+         WHERE sr."organizationId" = $1 AND sr."saleId" IS NULL AND sr."customerId" IS NOT NULL GROUP BY sr."customerId"
+       ) ret ON ret."customerId" = p."id"
+       WHERE p."organizationId" = $1 AND p."type" IN ('CUSTOMER', 'BOTH')`,
       [orgId]
     ),
     queryOne<{ total: number }>(
-      `SELECT COALESCE(SUM("duePaisa"), 0) AS total FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL'`,
+      `SELECT COALESCE(SUM(GREATEST(0,
+                (CASE WHEN p."openingIsPayable" = true THEN COALESCE(p."openingPaisa", 0) ELSE 0 END)
+                + COALESCE(pd."due", 0)
+                - COALESCE(up."unalloc", 0)
+              )), 0) AS total
+       FROM "Party" p
+       LEFT JOIN (SELECT "supplierId", SUM("duePaisa") AS "due" FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "supplierId") pd ON pd."supplierId" = p."id"
+       LEFT JOIN (
+         SELECT pay."partyId", SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."alloc", 0))) AS "unalloc"
+         FROM "Payment" pay LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "alloc" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+         WHERE pay."organizationId" = $1 AND pay."direction" = 'PAYMENT' GROUP BY pay."partyId"
+       ) up ON up."partyId" = p."id"
+       WHERE p."organizationId" = $1 AND p."type" IN ('SUPPLIER', 'BOTH')`,
       [orgId]
     ),
     queryOne<{ total: number }>(

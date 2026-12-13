@@ -2,7 +2,8 @@ import { Router } from "express";
 import ExcelJS from "exceljs";
 import { query } from "../../lib/db";
 import { checkInvoiceIntegrity } from "../../domain/invoice";
-import { canSyncSheets, canViewFinancials } from "../../domain/permissions";
+import { canSyncSheets, canViewFinancials, hasAnyPermission, PERMISSION_KEYS } from "../../domain/permissions";
+import { forbidden } from "../../lib/errors";
 import type { PeriodPreset } from "../../domain/pnl";
 import { env } from "../../config/env";
 import { audit } from "../../lib/audit";
@@ -29,11 +30,13 @@ reportsRouter.get(
   requirePermission(canViewFinancials),
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
+    const rawMonth = q.month !== undefined ? Number(q.month) : undefined;
+    const zeroBasedMonth = rawMonth !== undefined && Number.isFinite(rawMonth) ? (rawMonth >= 1 && rawMonth <= 12 ? rawMonth - 1 : rawMonth) : undefined;
     const report = await buildPnlReport(
       req.authUser.orgId,
       {
         preset: (q.preset as PeriodPreset) ?? "this_month",
-        opts: { date: q.date, month: q.month ? Number(q.month) : undefined, year: q.year ? Number(q.year) : undefined, from: q.from, to: q.to },
+        opts: { date: q.date, month: zeroBasedMonth, year: q.year ? Number(q.year) : undefined, from: q.from, to: q.to },
       },
       q.compare !== "false"
     );
@@ -162,11 +165,25 @@ reportsRouter.get(
     if (q.length < 2) return res.json({ results: [] });
     const orgId = req.authUser.orgId;
     const like = `%${q}%`;
+    const u = req.authUser;
+    const canCustomers = hasAnyPermission(u, [PERMISSION_KEYS.CUSTOMER_VIEW, PERMISSION_KEYS.CUSTOMER_CREATE, PERMISSION_KEYS.SUPPLIER_VIEW]);
+    const canSales = hasAnyPermission(u, [PERMISSION_KEYS.SALE_VIEW, PERMISSION_KEYS.SALE_CREATE]);
+    const canProducts = hasAnyPermission(u, [PERMISSION_KEYS.PRODUCT_VIEW, PERMISSION_KEYS.STOCK_VIEW]);
+    const canProd = hasAnyPermission(u, [PERMISSION_KEYS.PRODUCTION_VIEW, PERMISSION_KEYS.PRODUCTION_CREATE]);
+
     const [parties, sales, products, batches] = await Promise.all([
-      query<any>(`SELECT "id","code","slug","name","type","phone","shopName" FROM "Party" WHERE "organizationId" = $1 AND ("name" ILIKE $2 OR "phone" ILIKE $2 OR "code" ILIKE $2) LIMIT 6`, [orgId, like]),
-      query<any>(`SELECT s."id", s."invoiceNo", c."name" AS "customerName" FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId" WHERE s."organizationId" = $1 AND (s."invoiceNo" ILIKE $2 OR c."name" ILIKE $2) LIMIT 6`, [orgId, like]),
-      query<any>(`SELECT "id","code","nameEn" FROM "Product" WHERE "organizationId" = $1 AND ("nameEn" ILIKE $2 OR "code" ILIKE $2) LIMIT 6`, [orgId, like]),
-      query<any>(`SELECT "id","batchNo","extractionPct" FROM "ProductionBatch" WHERE "organizationId" = $1 AND "batchNo" ILIKE $2 LIMIT 4`, [orgId, like]),
+      canCustomers
+        ? query<any>(`SELECT "id","code","slug","name","type","phone","shopName" FROM "Party" WHERE "organizationId" = $1 AND ("name" ILIKE $2 OR "phone" ILIKE $2 OR "code" ILIKE $2) LIMIT 6`, [orgId, like])
+        : Promise.resolve([]),
+      canSales
+        ? query<any>(`SELECT s."id", s."invoiceNo", c."name" AS "customerName" FROM "Sale" s JOIN "Party" c ON c."id" = s."customerId" WHERE s."organizationId" = $1 AND (s."invoiceNo" ILIKE $2 OR c."name" ILIKE $2) LIMIT 6`, [orgId, like])
+        : Promise.resolve([]),
+      canProducts
+        ? query<any>(`SELECT "id","code","nameEn" FROM "Product" WHERE "organizationId" = $1 AND ("nameEn" ILIKE $2 OR "code" ILIKE $2) LIMIT 6`, [orgId, like])
+        : Promise.resolve([]),
+      canProd
+        ? query<any>(`SELECT "id","batchNo","extractionPct" FROM "ProductionBatch" WHERE "organizationId" = $1 AND "batchNo" ILIKE $2 LIMIT 4`, [orgId, like])
+        : Promise.resolve([]),
     ]);
     return res.json({
       results: [
@@ -179,7 +196,7 @@ reportsRouter.get(
         })),
         ...sales.map((s) => ({ type: "SALE", id: s.id, title: s.invoiceNo, subtitle: s.customerName, href: `/sales/${String(s.invoiceNo || s.id).toLowerCase()}` })),
         ...products.map((p) => ({ type: "PRODUCT", id: p.id, title: p.nameEn, subtitle: p.code, href: `/products` })),
-        ...batches.map((b) => ({ type: "PRODUCTION", id: b.id, title: b.batchNo, subtitle: `${Number(b.extractionPct)}% yield`, href: `/production` })),
+        ...batches.map((b) => ({ type: "PRODUCTION", id: b.id, title: b.batchNo, subtitle: `${Number(b.extractionPct)}% yield`, href: `/production/${encodeURIComponent(b.batchNo || b.id)}` })),
       ],
     });
   })
@@ -192,14 +209,25 @@ reportsRouter.get(
     const q = req.query as Record<string, string | undefined>;
     const kind = q.kind ?? "sales";
     const orgId = req.authUser.orgId;
+    if (kind === "pnl" && !canViewFinancials(req.authUser)) {
+      throw forbidden("Financial reports permission required to export Profit & Loss");
+    }
+    if (kind === "sales" && !hasAnyPermission(req.authUser, [PERMISSION_KEYS.SALE_VIEW, PERMISSION_KEYS.REPORT_VIEW])) {
+      throw forbidden("Sales view permission required to export Sales");
+    }
+    if (kind !== "pnl" && kind !== "sales" && !hasAnyPermission(req.authUser, [PERMISSION_KEYS.PURCHASE_VIEW, PERMISSION_KEYS.REPORT_VIEW])) {
+      throw forbidden("Purchase view permission required to export Purchases");
+    }
     const wb = new ExcelJS.Workbook();
     wb.creator = "MillBooks";
     const ws = wb.addWorksheet(kind === "pnl" ? "Profit and Loss" : kind);
 
     if (kind === "pnl") {
+      const rawMonth = q.month !== undefined ? Number(q.month) : undefined;
+      const zeroBasedMonth = rawMonth !== undefined && Number.isFinite(rawMonth) ? (rawMonth >= 1 && rawMonth <= 12 ? rawMonth - 1 : rawMonth) : undefined;
       const { statement, period, appropriation } = await buildPnlReport(
         orgId,
-        { preset: (q.preset as PeriodPreset) ?? "this_month", opts: { from: q.from, to: q.to } },
+        { preset: (q.preset as PeriodPreset) ?? "this_month", opts: { date: q.date, month: zeroBasedMonth, year: q.year ? Number(q.year) : undefined, from: q.from, to: q.to } },
         false
       );
       ws.columns = [{ header: "MillBooks — Manufacturing Profit & Loss", key: "k", width: 44 }, { header: "BDT", key: "v", width: 18 }];

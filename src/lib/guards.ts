@@ -55,11 +55,12 @@ export function businessDate(value: string): Date {
   return date;
 }
 
-export async function assertDateUnlocked(orgId: string, dateStr: string, createAlert = true): Promise<void> {
+export async function assertDateUnlocked(orgId: string, dateStr: string, createAlert = true, tx?: DbClient): Promise<void> {
   businessDate(dateStr);
   const closing = await queryOne<{ id: string; status: string }>(
     `SELECT "id", "status" FROM "DailyClosing" WHERE "organizationId" = $1 AND "businessDate" = $2::date LIMIT 1`,
-    [orgId, dateStr]
+    [orgId, dateStr],
+    tx
   );
   if (closing && closing.status === "APPROVED") {
     if (createAlert) {

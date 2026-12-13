@@ -33,7 +33,7 @@ export const purchaseInput = z.object({
 });
 export const productionInput = z.object({
   batchDate: date, shift: optionalText, wheatProductId: id, wheatKg: positive,
-  outputs: z.array(z.object({ productId: id, qtyKg: money })).min(1).max(100),
+  outputs: z.array(z.object({ productId: id, qtyKg: positive })).min(1).max(100),
   directCost: money.optional(), notes: optionalText, idempotencyKey: key,
 });
 export const paymentInput = z.object({
@@ -76,7 +76,7 @@ export const investorUpdateInput = z.object({
 });
 export const investorDeleteInput = z.object({ investorId: id });
 export const returnInput = z.object({
-  returnDate: date, customerId: id.optional(), saleId: id.optional(), reason: optionalText,
+  returnDate: date, customerId: id.optional(), saleId: id.optional(), refundAccountId: id.optional(), reason: optionalText,
   items: z.array(z.object({ productId: id, qtyKg: positive, amountTaka: money })).min(1).max(200),
   idempotencyKey: key,
 });

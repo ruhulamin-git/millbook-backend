@@ -15,6 +15,29 @@ export type MovementType =
   | "OTHER_IN"
   | "OTHER_OUT";
 
+/**
+ * Computes exact integer-paisa issue cost for removing `issueKg` from a pool of
+ * `(availKg, balanceValuePaisa)`. When removing 100% of available stock, returns
+ * the exact remaining `balanceValuePaisa` so zero-kg balances always hold 0 paisa.
+ */
+export function computeIssueCost(
+  availKg: number,
+  balanceValuePaisa: number,
+  issueKg: number
+): { unitCostPaisa: number; totalCostPaisa: number } {
+  if (availKg <= 0 || issueKg <= 0) return { unitCostPaisa: 0, totalCostPaisa: 0 };
+  const val = Math.round(balanceValuePaisa);
+  if (issueKg >= availKg - 1e-9) {
+    return {
+      unitCostPaisa: Math.round(val / availKg),
+      totalCostPaisa: val,
+    };
+  }
+  const totalCostPaisa = Math.round((val * issueKg) / availKg);
+  const unitCostPaisa = Math.round(totalCostPaisa / issueKg);
+  return { unitCostPaisa, totalCostPaisa };
+}
+
 export async function writeMovement(
   tx: DbClient,
   input: {
@@ -22,6 +45,8 @@ export async function writeMovement(
     productId: string;
     qtyBaseKg: number;
     unitCostPaisa: number;
+    /** Optional exact signed total cost in paisa (avoids qty * roundedUnitCost drift). */
+    totalCostPaisa?: number;
     type: MovementType;
     referenceType?: string;
     referenceId?: string;
@@ -30,7 +55,10 @@ export async function writeMovement(
     allowNegative?: boolean;
   }
 ) {
-  const totalCost = Math.round(Math.abs(input.qtyBaseKg) * input.unitCostPaisa) * (input.qtyBaseKg < 0 ? -1 : 1);
+  const totalCost =
+    input.totalCostPaisa !== undefined
+      ? Math.round(input.totalCostPaisa)
+      : Math.round(Math.abs(input.qtyBaseKg) * input.unitCostPaisa) * (input.qtyBaseKg < 0 ? -1 : 1);
   const unitCost = Math.round(input.unitCostPaisa);
 
   await query(

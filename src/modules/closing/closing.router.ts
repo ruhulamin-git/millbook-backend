@@ -13,20 +13,22 @@ import { requireAuth, requirePermission, requirePermissionKey } from "../../midd
 import { realtime } from "../../realtime/socket";
 
 function localTodayIso(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  // Always compute business "today" in Asia/Dhaka (UTC+6)
+  const dhakaMs = Date.now() + 6 * 60 * 60 * 1000;
+  return new Date(dhakaMs).toISOString().slice(0, 10);
 }
 
 async function computeClosingSummary(orgId: string, dateStr: string, manualOpening: number | null) {
+  // Include archived accounts so historical cash opening/expected balances never shift retroactively
   const [cashOpen, bankOpen, priorCash, priorBank, todayTxns] = await Promise.all([
-    queryOne<{ sum: number }>(`SELECT COALESCE(SUM("openingPaisa"),0) AS sum FROM "FinancialAccount" WHERE "organizationId" = $1 AND "type" = 'CASH' AND "isActive" = true`, [orgId]),
-    queryOne<{ sum: number }>(`SELECT COALESCE(SUM("openingPaisa"),0) AS sum FROM "FinancialAccount" WHERE "organizationId" = $1 AND "type" <> 'CASH' AND "isActive" = true`, [orgId]),
-    queryOne<{ sum: number }>(`SELECT COALESCE(SUM(t."amountPaisa" * t."direction"),0) AS sum FROM "AccountTransaction" t JOIN "FinancialAccount" a ON a."id" = t."accountId" WHERE t."organizationId" = $1 AND t."txnDate" < $2::date AND a."type" = 'CASH' AND a."isActive" = true`, [orgId, dateStr]),
-    queryOne<{ sum: number }>(`SELECT COALESCE(SUM(t."amountPaisa" * t."direction"),0) AS sum FROM "AccountTransaction" t JOIN "FinancialAccount" a ON a."id" = t."accountId" WHERE t."organizationId" = $1 AND t."txnDate" < $2::date AND a."type" <> 'CASH' AND a."isActive" = true`, [orgId, dateStr]),
+    queryOne<{ sum: number }>(`SELECT COALESCE(SUM("openingPaisa"),0) AS sum FROM "FinancialAccount" WHERE "organizationId" = $1 AND "type" = 'CASH'`, [orgId]),
+    queryOne<{ sum: number }>(`SELECT COALESCE(SUM("openingPaisa"),0) AS sum FROM "FinancialAccount" WHERE "organizationId" = $1 AND "type" <> 'CASH'`, [orgId]),
+    queryOne<{ sum: number }>(`SELECT COALESCE(SUM(t."amountPaisa" * t."direction"),0) AS sum FROM "AccountTransaction" t JOIN "FinancialAccount" a ON a."id" = t."accountId" WHERE t."organizationId" = $1 AND t."txnDate" < $2::date AND a."type" = 'CASH'`, [orgId, dateStr]),
+    queryOne<{ sum: number }>(`SELECT COALESCE(SUM(t."amountPaisa" * t."direction"),0) AS sum FROM "AccountTransaction" t JOIN "FinancialAccount" a ON a."id" = t."accountId" WHERE t."organizationId" = $1 AND t."txnDate" < $2::date AND a."type" <> 'CASH'`, [orgId, dateStr]),
     query<{ amountPaisa: number; direction: number; accType: string }>(
       `SELECT t."amountPaisa", t."direction", a."type" AS "accType"
        FROM "AccountTransaction" t JOIN "FinancialAccount" a ON a."id" = t."accountId"
-       WHERE t."organizationId" = $1 AND t."txnDate" = $2::date AND a."isActive" = true`,
+       WHERE t."organizationId" = $1 AND t."txnDate" = $2::date`,
       [orgId, dateStr]
     ),
   ]);
@@ -61,7 +63,7 @@ export const closingRouter = Router();
 
 closingRouter.get(
   "/",
-  requireAuth,
+  requirePermissionKey([PERMISSION_KEYS.CLOSING_VIEW, PERMISSION_KEYS.CLOSING_SUBMIT, PERMISSION_KEYS.CLOSING_APPROVE]),
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string | undefined>;
     const dateFilter = getDateFilter(q);
@@ -93,7 +95,7 @@ closingRouter.get(
 
 closingRouter.get(
   "/preview",
-  requireAuth,
+  requirePermissionKey([PERMISSION_KEYS.CLOSING_VIEW, PERMISSION_KEYS.CLOSING_SUBMIT, PERMISSION_KEYS.CLOSING_APPROVE]),
   asyncHandler(async (req, res) => {
     const dateStr = String(req.query.date || localTodayIso());
     businessDate(dateStr);
@@ -202,41 +204,79 @@ closingRouter.post(
   requirePermission(canApproveClosing, "Owner only"),
   asyncHandler(async (req, res) => {
     const orgId = req.authUser.orgId;
-    const c = await queryOne<any>(`SELECT * FROM "DailyClosing" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId]);
-    if (!c) throw notFound("Closing not found");
-    if (c.status !== "SUBMITTED") throw new Error("Only a submitted closing can be approved");
+    let varianceAlert: { id: string; type: string; severity: "INFO" | "WARNING" | "CRITICAL"; title: string; message: string } | null = null;
+    const { updated, dateStr, fresh, actual, freshVariance } = await withTransaction(async (tx) => {
+      const c = await queryOne<any>(
+        `SELECT * FROM "DailyClosing" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`,
+        [String(req.params.id), orgId],
+        tx
+      );
+      if (!c) throw notFound("Closing not found");
+      if (c.status !== "SUBMITTED") throw new Error("Only a submitted closing can be approved");
 
-    // Reconcile expected cash against the latest ledger before locking the date
-    const dateStr = String(c.businessDate).slice(0, 10);
-    let parsedSummary: { openingCashSource?: string } = {};
-    try {
-      parsedSummary = c.summaryJson ? JSON.parse(c.summaryJson) : {};
-    } catch {
-      parsedSummary = {};
-    }
-    const manualOpening = parsedSummary.openingCashSource === "MANUAL" ? Number(c.openingCashPaisa) : null;
-    const fresh = await computeClosingSummary(orgId, dateStr, manualOpening);
-    const actual = Number(c.actualCashPaisa);
-    const freshVariance = actual - fresh.expected;
+      const dStr = String(c.businessDate).slice(0, 10);
+      let parsedSummary: { openingCashSource?: string } = {};
+      try {
+        parsedSummary = c.summaryJson ? JSON.parse(c.summaryJson) : {};
+      } catch {
+        parsedSummary = {};
+      }
+      const manualOpening = parsedSummary.openingCashSource === "MANUAL" ? Number(c.openingCashPaisa) : null;
+      const calc = await computeClosingSummary(orgId, dStr, manualOpening);
+      const act = Number(c.actualCashPaisa);
+      const fVar = act - calc.expected;
 
-    const updated = await queryOne(
-      `UPDATE "DailyClosing"
-       SET "status" = 'APPROVED', "approvedById" = $1,
-           "openingCashPaisa" = $2, "expectedCashPaisa" = $3, "variancePaisa" = $4, "summaryJson" = $5
-       WHERE "id" = $6 RETURNING *`,
-      [req.authUser.id, fresh.openingCash, fresh.expected, freshVariance, JSON.stringify(fresh.summary), c.id]
-    );
+      const upd = await queryOne<any>(
+        `UPDATE "DailyClosing"
+         SET "status" = 'APPROVED', "approvedById" = $1,
+             "openingCashPaisa" = $2, "expectedCashPaisa" = $3, "variancePaisa" = $4, "summaryJson" = $5
+         WHERE "id" = $6 RETURNING *`,
+        [req.authUser.id, calc.openingCash, calc.expected, fVar, JSON.stringify(calc.summary), c.id],
+        tx
+      );
+
+      await query(
+        `UPDATE "Alert" SET "status" = 'RESOLVED', "resolution" = $3
+         WHERE "organizationId" = $1 AND "entityType" = 'DAILY_CLOSING' AND "entityId" = $2 AND "type" = 'CASH_VARIANCE' AND "status" = 'OPEN'`,
+        [orgId, c.id, fVar === 0 ? "Variance reconciled to ৳0 upon approval" : "Updated on approval"],
+        tx
+      );
+      if (fVar !== 0) {
+        const absTaka = Math.abs(fVar) / 100;
+        const severity: "CRITICAL" | "WARNING" = absTaka >= 1000 ? "CRITICAL" : "WARNING";
+        const kind = fVar < 0 ? "Cash Shortage" : "Cash Excess";
+        varianceAlert = await queryOne<any>(
+          `INSERT INTO "Alert" ("id","organizationId","type","severity","title","message","entityType","entityId","status")
+           VALUES ($1,$2,'CASH_VARIANCE',$3,$4,$5,'DAILY_CLOSING',$6,'OPEN') RETURNING *`,
+          [
+            newId(),
+            orgId,
+            severity,
+            `${kind} on Approved Closing (${dStr})`,
+            `Expected ৳${(calc.expected / 100).toLocaleString()} vs Counted ৳${(act / 100).toLocaleString()} (Variance: ${fVar > 0 ? "+" : "-"}৳${absTaka.toLocaleString()}).`,
+            c.id,
+          ],
+          tx
+        );
+      }
+      return { updated: upd, dateStr: dStr, fresh: calc, actual: act, freshVariance: fVar };
+    });
+
     await audit({
       orgId,
       actorId: req.authUser.id,
       actorRole: req.authUser.role,
       action: "CLOSING_APPROVE",
       entityType: "CLOSING",
-      entityId: c.id,
+      entityId: updated.id,
       newJson: { businessDate: dateStr, expectedCashPaisa: fresh.expected, actualCashPaisa: actual, variancePaisa: freshVariance },
     });
-    realtime.emitApprovalDecided({ orgId, kind: "CLOSING", entityId: c.id, status: "APPROVED", actorName: req.authUser.name });
+    realtime.emitApprovalDecided({ orgId, kind: "CLOSING", entityId: updated.id, status: "APPROVED", actorName: req.authUser.name });
     realtime.emitClosingUpdated({ orgId, businessDate: dateStr, status: "APPROVED" });
+    if (varianceAlert) {
+      const a = varianceAlert as { id: string; type: string; severity: "INFO" | "WARNING" | "CRITICAL"; title: string; message: string };
+      realtime.emitAlertCreated({ orgId, alertId: a.id, type: a.type, severity: a.severity, title: a.title, message: a.message });
+    }
     return res.json({ ok: true, closing: serialize(updated) });
   })
 );
@@ -278,6 +318,7 @@ closingRouter.post(
     const orgId = req.authUser.orgId;
     const c = await queryOne<any>(`SELECT * FROM "DailyClosing" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId]);
     if (!c) throw notFound("Closing not found");
+    if (c.status !== "APPROVED") throw new Error("Only an approved (locked) closing can be reopened");
     const updated = await queryOne(
       `UPDATE "DailyClosing" SET "status" = 'REOPENED', "notes" = $1 WHERE "id" = $2 RETURNING *`,
       [`${c.notes ?? ""}\nREOPENED: ${body.reason}`.trim(), c.id]

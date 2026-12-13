@@ -30,6 +30,14 @@ export function errorMiddleware(err: unknown, _req: Request, res: Response, _nex
   if (err instanceof AppError) {
     return res.status(err.statusCode).json({ error: err.message, code: err.code });
   }
+  const pgErr = err as { code?: string; constraint?: string; detail?: string } | null;
+  if (pgErr?.code === "23505") {
+    const constraint = String(pgErr.constraint ?? "").toLowerCase();
+    if (constraint.includes("idempotency")) {
+      return res.status(409).json({ error: "Duplicate request detected (already submitted).", code: "DUPLICATE_REQUEST" });
+    }
+    return res.status(409).json({ error: "A record with the same unique identifier or name already exists.", code: "CONFLICT" });
+  }
   const msg = safeMessage(err);
   return res.status(400).json({ error: msg, code: "ERROR" });
 }

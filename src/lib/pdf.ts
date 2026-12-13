@@ -1,11 +1,38 @@
+import "regenerator-runtime/runtime";
+import fs from "fs";
+import path from "path";
+import fontkit from "@pdf-lib/fontkit";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 
+const HAS_NON_LATIN = /[^\x00-\xFF]/;
+
+let cachedBengaliFontBytes: Uint8Array | null | undefined;
+function getBengaliFontBytes(): Uint8Array | null {
+  if (cachedBengaliFontBytes !== undefined) return cachedBengaliFontBytes;
+  const candidates = [
+    path.resolve(__dirname, "../../assets/fonts/NotoSansBengali-Regular.ttf"),
+    path.resolve(process.cwd(), "assets/fonts/NotoSansBengali-Regular.ttf"),
+    "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+  ];
+  for (const fp of candidates) {
+    try {
+      if (fs.existsSync(fp)) {
+        cachedBengaliFontBytes = fs.readFileSync(fp);
+        return cachedBengaliFontBytes;
+      }
+    } catch {
+      // try next path
+    }
+  }
+  cachedBengaliFontBytes = null;
+  return null;
+}
+
 /**
- * Standard Helvetica only supports WinAnsi (Latin-1).
- * Replace common Unicode symbols (like ৳ or em-dash) and strip unsupported glyphs
- * so PDF generation never throws a WinAnsi encoding error.
+ * Normalize currency symbols & punctuation. Keeps Bengali Unicode intact when a Unicode font is available;
+ * otherwise falls back safely to Latin-1 so pdf-lib never throws WinAnsi encoding errors.
  */
-function pdfSafe(input: unknown): string {
+function pdfSafe(input: unknown, allowUnicode = false): string {
   const s = String(input ?? "")
     .replace(/৳/g, "BDT ")
     .replace(/[—–−]/g, "-")
@@ -14,15 +41,34 @@ function pdfSafe(input: unknown): string {
     .replace(/·/g, "|")
     .replace(/\s+/g, " ")
     .trim();
-  return s.replace(/[^\x20-\x7E\xA0-\xFF]/g, "");
+  return allowUnicode ? s : s.replace(/[^\x20-\x7E\xA0-\xFF]/g, "");
+}
+
+function groupSouthAsianNumber(val: number, decimals = 2): string {
+  const factor = Math.pow(10, Math.max(0, decimals));
+  const scaled = Math.round(Math.abs(val) * factor);
+  const sign = val < 0 && scaled > 0 ? "-" : "";
+  const intPart = Math.floor(scaled / factor);
+  const decPart = scaled % factor;
+  const s = intPart.toString();
+  let grouped: string;
+  if (s.length <= 3) grouped = s;
+  else {
+    const last3 = s.slice(-3);
+    let rest = s.slice(0, -3);
+    const parts: string[] = [];
+    while (rest.length > 2) {
+      parts.unshift(rest.slice(-2));
+      rest = rest.slice(0, -2);
+    }
+    if (rest) parts.unshift(rest);
+    grouped = parts.join(",") + "," + last3;
+  }
+  return decimals > 0 ? `${sign}${grouped}.${decPart.toString().padStart(decimals, "0")}` : `${sign}${grouped}`;
 }
 
 function fmtMoney(paisa: number, decimals = 2): string {
-  const val = Number(paisa || 0) / 100;
-  return `BDT ${val.toLocaleString("en-US", {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  })}`;
+  return `BDT ${groupSouthAsianNumber(Number(paisa || 0) / 100, decimals)}`;
 }
 
 // Pure monochrome grayscale palette — zero color, ultra-light hairlines
@@ -30,6 +76,14 @@ const BLACK = rgb(0, 0, 0);
 const DARK = rgb(0.18, 0.18, 0.18);
 const MUTED = rgb(0.45, 0.45, 0.45);
 const BORDER = rgb(0.82, 0.82, 0.82);
+
+function resolveTextAndFont(text: string, font: PDFFont, bnFont?: PDFFont | null): { safe: string; activeFont: PDFFont } {
+  const raw = pdfSafe(text, Boolean(bnFont));
+  if (bnFont && HAS_NON_LATIN.test(raw)) {
+    return { safe: raw, activeFont: bnFont };
+  }
+  return { safe: pdfSafe(raw, false), activeFont: font };
+}
 
 function drawRight(
   page: PDFPage,
@@ -39,16 +93,17 @@ function drawRight(
   size: number,
   font: PDFFont,
   color = DARK,
-  maxWidth?: number
+  maxWidth?: number,
+  bnFont?: PDFFont | null
 ) {
-  let safe = pdfSafe(text);
+  let { safe, activeFont } = resolveTextAndFont(text, font, bnFont);
   if (maxWidth && maxWidth > 0) {
-    while (safe.length > 1 && font.widthOfTextAtSize(safe, size) > maxWidth) {
+    while (safe.length > 1 && activeFont.widthOfTextAtSize(safe, size) > maxWidth) {
       safe = safe.slice(0, -1);
     }
   }
-  const w = font.widthOfTextAtSize(safe, size);
-  page.drawText(safe, { x: rightX - w, y, size, font, color });
+  const w = activeFont.widthOfTextAtSize(safe, size);
+  page.drawText(safe, { x: rightX - w, y, size, font: activeFont, color });
 }
 
 function drawClipped(
@@ -59,13 +114,14 @@ function drawClipped(
   maxWidth: number,
   size: number,
   font: PDFFont,
-  color = DARK
+  color = DARK,
+  bnFont?: PDFFont | null
 ) {
-  let safe = pdfSafe(text);
-  while (safe.length > 1 && font.widthOfTextAtSize(safe, size) > maxWidth) {
+  let { safe, activeFont } = resolveTextAndFont(text, font, bnFont);
+  while (safe.length > 1 && activeFont.widthOfTextAtSize(safe, size) > maxWidth) {
     safe = safe.slice(0, -1);
   }
-  page.drawText(safe, { x, y, size, font, color });
+  page.drawText(safe, { x, y, size, font: activeFont, color });
 }
 
 export interface InvoicePdfInput {
@@ -79,7 +135,10 @@ export interface InvoicePdfInput {
     totalPaisa: number;
     paidPaisa: number;
     duePaisa: number;
+    returnedPaisa?: number;
     paymentMethod?: string | null;
+    accountName?: string | null;
+    voidReason?: string | null;
     notes?: string | null;
     customerName: string;
     customerPhone?: string | null;
@@ -98,9 +157,12 @@ export interface InvoicePdfInput {
 
 export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<Buffer> {
   const pdf = await PDFDocument.create();
+  pdf.registerFontkit(fontkit);
   let page = pdf.addPage([595.28, 841.89]); // A4 portrait
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const bnBytes = getBengaliFontBytes();
+  const bnFont = bnBytes ? await pdf.embedFont(bnBytes, { subset: true }).catch(() => null) : null;
 
   const margin = 42;
   const pageW = 595.28;
@@ -109,24 +171,18 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
 
   // Simple Monochrome Header
   let y = 795;
-  page.drawText(pdfSafe(input.org.name || "MillBooks Flour Mill"), {
-    x: margin,
-    y,
-    size: 16,
-    font: bold,
-    color: BLACK,
-  });
+  drawClipped(page, input.org.name || "MillBooks Flour Mill", margin, y, 310, 16, bold, BLACK, bnFont);
   drawRight(page, "SALES INVOICE", rightX, y + 1, 13, bold, BLACK);
 
   y -= 15;
   if (input.org.address) {
-    drawClipped(page, input.org.address, margin, y, 310, 9, font, MUTED);
+    drawClipped(page, input.org.address, margin, y, 310, 9, font, MUTED, bnFont);
   }
   drawRight(page, `Invoice #: ${input.sale.invoiceNo}`, rightX, y, 10, bold, BLACK);
 
   y -= 13;
   if (input.org.phone) {
-    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 310, 9, font, MUTED);
+    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 310, 9, font, MUTED, bnFont);
   }
   drawRight(page, `Date: ${String(input.sale.invoiceDate).slice(0, 10)}`, rightX, y, 9, font, MUTED);
 
@@ -135,6 +191,31 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
 
   y -= 12;
   page.drawLine({ start: { x: margin, y }, end: { x: rightX, y }, thickness: 0.4, color: BORDER });
+
+  // VOID Banner if invoice is cancelled
+  if (input.sale.status === "VOID") {
+    y -= 14;
+    const voidBoxH = input.sale.voidReason ? 36 : 24;
+    page.drawRectangle({
+      x: margin,
+      y: y - voidBoxH + 10,
+      width: contentW,
+      height: voidBoxH,
+      borderColor: BLACK,
+      borderWidth: 0.6,
+    });
+    page.drawText("VOIDED / CANCELLED INVOICE - ALL STOCK & PAYMENTS REVERSED", {
+      x: margin + 10,
+      y: y - 4,
+      size: 9,
+      font: bold,
+      color: BLACK,
+    });
+    if (input.sale.voidReason) {
+      drawClipped(page, `Void Reason: ${input.sale.voidReason}`, margin + 10, y - 18, contentW - 20, 8.5, font, DARK, bnFont);
+    }
+    y -= voidBoxH;
+  }
 
   // Bill To (simple bordered box, pure white background)
   y -= 16;
@@ -147,7 +228,7 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
     borderWidth: 0.4,
   });
   page.drawText("BILL TO", { x: margin + 10, y: y - 4, size: 8, font: bold, color: MUTED });
-  drawClipped(page, input.sale.customerName, margin + 10, y - 19, 340, 11, bold, BLACK);
+  drawClipped(page, input.sale.customerName, margin + 10, y - 19, 340, 11, bold, BLACK, bnFont);
   const custMeta = [
     input.sale.customerPhone ? `Phone: ${input.sale.customerPhone}` : "",
     input.sale.customerAddress || "",
@@ -155,7 +236,7 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
     .filter(Boolean)
     .join("  |  ");
   if (custMeta) {
-    drawClipped(page, custMeta, margin + 10, y - 34, contentW - 20, 9, font, MUTED);
+    drawClipped(page, custMeta, margin + 10, y - 34, contentW - 20, 9, font, MUTED, bnFont);
   }
 
   // Items Table (generous widths + clipped cells — zero overlap)
@@ -189,7 +270,7 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
     const it = input.items[i];
     page.drawText(String(i + 1), { x: margin + 4, y: y + 1, size: 8.5, font, color: MUTED });
     const label = it.code ? `${it.nameEn} (${it.code})` : it.nameEn;
-    drawClipped(page, label, colProduct + 16, y + 1, 155, 8.5, font, BLACK);
+    drawClipped(page, label, colProduct + 16, y + 1, 155, 8.5, font, BLACK, bnFont);
     drawRight(page, `${Number(it.qty)} ${it.unitCode}`, colQtyRight, y + 1, 8.5, font, DARK, 60);
     drawRight(page, `${Number(it.baseKg).toFixed(2)}`, colWeightRight, y + 1, 8.5, font, MUTED, 66);
     drawRight(page, fmtMoney(it.ratePerKgPaisa, 2), colRateRight, y + 1, 8.5, font, DARK, 84);
@@ -206,7 +287,7 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
     y -= 20;
   }
 
-  if (y < 210) {
+  if (y < 255) {
     page = pdf.addPage([595.28, 841.89]);
     y = 780;
   }
@@ -236,13 +317,28 @@ export async function generateSalesInvoicePdf(input: InvoicePdfInput): Promise<B
     drawSumRow("Discount", `- ${fmtMoney(input.sale.discountPaisa)}`);
   }
   drawSumRow("Net Total", fmtMoney(input.sale.totalPaisa), { bold: true, topRule: true });
+  if (Number(input.sale.returnedPaisa ?? 0) > 0) {
+    drawSumRow("Less: Sales Returns", `- ${fmtMoney(Number(input.sale.returnedPaisa))}`);
+  }
   drawSumRow("Paid", fmtMoney(input.sale.paidPaisa));
   drawSumRow("Balance Due", fmtMoney(input.sale.duePaisa), { bold: true, topRule: true });
 
+  const payMeta = [
+    input.sale.paymentMethod ? `Method: ${input.sale.paymentMethod}` : "",
+    input.sale.accountName ? `Account: ${input.sale.accountName}` : "",
+  ]
+    .filter(Boolean)
+    .join("  |  ");
+  if (payMeta && input.sale.status !== "VOID") {
+    y -= 6;
+    drawClipped(page, payMeta, margin, y, contentW, 8.5, font, MUTED);
+    y -= 6;
+  }
+
   if (input.sale.notes) {
-    y -= 10;
+    y -= 8;
     page.drawText("Notes:", { x: margin, y, size: 9, font: bold, color: BLACK });
-    drawClipped(page, input.sale.notes, margin + 36, y, contentW - 36, 9, font, MUTED);
+    drawClipped(page, input.sale.notes, margin + 36, y, contentW - 36, 9, font, MUTED, bnFont);
   }
 
   // Signature & Footer
@@ -277,14 +373,18 @@ export interface PaymentReceiptPdfInput {
     partyPhone?: string | null;
     partyAddress?: string | null;
     partyCode?: string | null;
+    allocations?: Array<{ docNo: string; amountPaisa: number }>;
   };
 }
 
 export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): Promise<Buffer> {
   const pdf = await PDFDocument.create();
-  const page = pdf.addPage([595.28, 841.89]);
+  pdf.registerFontkit(fontkit);
+  let page = pdf.addPage([595.28, 841.89]);
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const bnBytes = getBengaliFontBytes();
+  const bnFont = bnBytes ? await pdf.embedFont(bnBytes, { subset: true }).catch(() => null) : null;
 
   const margin = 48;
   const pageW = 595.28;
@@ -296,24 +396,18 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
 
   // Simple Monochrome Header
   let y = 795;
-  page.drawText(pdfSafe(input.org.name || "MillBooks Flour Mill"), {
-    x: margin,
-    y,
-    size: 16,
-    font: bold,
-    color: BLACK,
-  });
+  drawClipped(page, input.org.name || "MillBooks Flour Mill", margin, y, 300, 16, bold, BLACK, bnFont);
   drawRight(page, docTitle, rightX, y + 1, 13, bold, BLACK);
 
   y -= 15;
   if (input.org.address) {
-    drawClipped(page, input.org.address, margin, y, 300, 9, font, MUTED);
+    drawClipped(page, input.org.address, margin, y, 300, 9, font, MUTED, bnFont);
   }
   drawRight(page, `Voucher #: ${voucherNo}`, rightX, y, 10, bold, BLACK);
 
   y -= 13;
   if (input.org.phone) {
-    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 300, 9, font, MUTED);
+    drawClipped(page, `Phone: ${input.org.phone}`, margin, y, 300, 9, font, MUTED, bnFont);
   }
   drawRight(page, `Date: ${String(input.payment.payDate).slice(0, 10)}`, rightX, y, 9, font, MUTED);
 
@@ -328,14 +422,14 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
     ...(input.payment.partyAddress ? [["Party Address", input.payment.partyAddress] as [string, string]] : []),
     ["Payment Method", input.payment.method || "Cash"],
     ...(input.payment.accountName ? [["Account", input.payment.accountName] as [string, string]] : []),
-    ["Reference", input.payment.reference || "-"],
+    ...(input.payment.reference ? [["Reference", input.payment.reference] as [string, string]] : []),
     ...(input.payment.notes ? [["Notes", input.payment.notes] as [string, string]] : []),
   ];
 
   for (let i = 0; i < rows.length; i++) {
     const [label, val] = rows[i];
     page.drawText(pdfSafe(label), { x: margin + 6, y: y + 1, size: 9, font, color: MUTED });
-    drawRight(page, val, rightX - 6, y + 1, 9, bold, BLACK, contentW * 0.6);
+    drawRight(page, val, rightX - 6, y + 1, 9, bold, BLACK, contentW * 0.6, bnFont);
     if (i < rows.length - 1) {
       page.drawLine({ start: { x: margin, y: y - 7 }, end: { x: rightX, y: y - 7 }, thickness: 0.35, color: BORDER });
     }
@@ -360,6 +454,36 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
     color: BLACK,
   });
   drawRight(page, fmtMoney(input.payment.amountPaisa, 2), rightX - 12, y - 1, 13.5, bold, BLACK, 165);
+
+  if (input.payment.allocations && input.payment.allocations.length > 0) {
+    y -= 38;
+    page.drawText(isReceipt ? "APPLIED TO INVOICES" : "APPLIED TO PURCHASES", {
+      x: margin,
+      y,
+      size: 8.5,
+      font: bold,
+      color: BLACK,
+    });
+    y -= 16;
+    for (let i = 0; i < input.payment.allocations.length; i++) {
+      if (y < 145) {
+        page = pdf.addPage([595.28, 841.89]);
+        y = 780;
+      }
+      const al = input.payment.allocations[i];
+      drawClipped(page, al.docNo, margin + 6, y, contentW - 160, 8.5, font, DARK, bnFont);
+      drawRight(page, fmtMoney(al.amountPaisa, 2), rightX - 6, y, 8.5, bold, BLACK, 140);
+      if (i < input.payment.allocations.length - 1) {
+        page.drawLine({ start: { x: margin, y: y - 6 }, end: { x: rightX, y: y - 6 }, thickness: 0.35, color: BORDER });
+      }
+      y -= 18;
+    }
+  }
+
+  if (y < 130) {
+    page = pdf.addPage([595.28, 841.89]);
+    y = 780;
+  }
 
   // Signatures
   const sigY = Math.max(100, y - 96);

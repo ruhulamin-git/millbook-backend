@@ -84,10 +84,13 @@ partiesRouter.get(
     const conds = [...baseConds];
     const params: unknown[] = [...baseParams];
 
+    const recExpr = `(CASE WHEN p."openingIsPayable" = false THEN COALESCE(p."openingPaisa", 0) ELSE 0 END + COALESCE(sd."receivablePaisa", 0) - COALESCE(ur."unallocPaisa", 0) - COALESCE(ret."creditPaisa", 0))`;
+    const payExpr = `(CASE WHEN p."openingIsPayable" = true THEN COALESCE(p."openingPaisa", 0) ELSE 0 END + COALESCE(pd."payablePaisa", 0) - COALESCE(up."unallocPaisa", 0))`;
+
     if (status === "ACTIVE") conds.push(`p."isActive" = true`);
     else if (status === "INACTIVE") conds.push(`p."isActive" = false`);
-    else if (status === "DUE") conds.push(`COALESCE(sd."receivablePaisa", 0) > 0`);
-    else if (status === "PAYABLE") conds.push(`COALESCE(pd."payablePaisa", 0) > 0`);
+    else if (status === "DUE") conds.push(`${recExpr} > 0`);
+    else if (status === "PAYABLE") conds.push(`${payExpr} > 0`);
 
     if (term) {
       params.push(`%${term}%`);
@@ -105,6 +108,32 @@ partiesRouter.get(
         SELECT "supplierId", COALESCE(SUM("totalPaisa"),0) AS "totalPurchasesPaisa", COALESCE(SUM("duePaisa"),0) AS "payablePaisa", COUNT(*)::int AS "purchasesCount"
         FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL' GROUP BY "supplierId"
       ) pd ON pd."supplierId" = p."id"
+      LEFT JOIN (
+        SELECT pay."partyId", COALESCE(SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."allocPaisa", 0))), 0) AS "unallocPaisa"
+        FROM "Payment" pay
+        LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "allocPaisa" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+        WHERE pay."organizationId" = $1 AND pay."direction" = 'RECEIPT'
+        GROUP BY pay."partyId"
+      ) ur ON ur."partyId" = p."id"
+      LEFT JOIN (
+        SELECT pay."partyId", COALESCE(SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."allocPaisa", 0))), 0) AS "unallocPaisa"
+        FROM "Payment" pay
+        LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "allocPaisa" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+        WHERE pay."organizationId" = $1 AND pay."direction" = 'PAYMENT'
+        GROUP BY pay."partyId"
+      ) up ON up."partyId" = p."id"
+      LEFT JOIN (
+        SELECT sr."customerId", COALESCE(SUM(GREATEST(0, sr."amountPaisa" - COALESCE(rt."refundedPaisa", 0))), 0) AS "creditPaisa"
+        FROM "SalesReturn" sr
+        LEFT JOIN (
+          SELECT "referenceId", SUM("amountPaisa") AS "refundedPaisa"
+          FROM "AccountTransaction"
+          WHERE "organizationId" = $1 AND "referenceType" = 'SALES_RETURN' AND "direction" = -1
+          GROUP BY "referenceId"
+        ) rt ON rt."referenceId" = sr."id"
+        WHERE sr."organizationId" = $1 AND sr."saleId" IS NULL AND sr."customerId" IS NOT NULL
+        GROUP BY sr."customerId"
+      ) ret ON ret."customerId" = p."id"
     `;
 
     const countParams = [...params];
@@ -116,10 +145,10 @@ partiesRouter.get(
       query<any>(
         `SELECT p.*,
                 COALESCE(sd."totalSalesPaisa", 0) AS "totalSalesPaisa",
-                COALESCE(sd."receivablePaisa", 0) AS "receivablePaisa",
+                ${recExpr} AS "receivablePaisa",
                 COALESCE(sd."salesCount", 0)::int AS "salesCount",
                 COALESCE(pd."totalPurchasesPaisa", 0) AS "totalPurchasesPaisa",
-                COALESCE(pd."payablePaisa", 0) AS "payablePaisa",
+                ${payExpr} AS "payablePaisa",
                 COALESCE(pd."purchasesCount", 0)::int AS "purchasesCount"
          ${fromJoin}
          WHERE ${conds.join(" AND ")}
@@ -139,11 +168,11 @@ partiesRouter.get(
       }>(
         `SELECT COUNT(*)::int AS "totalCount",
                 COUNT(*) FILTER (WHERE p."isActive" = true)::int AS "activeCount",
-                COUNT(*) FILTER (WHERE COALESCE(sd."receivablePaisa", 0) > 0)::int AS "dueCount",
+                COUNT(*) FILTER (WHERE ${recExpr} > 0)::int AS "dueCount",
                 COALESCE(SUM(COALESCE(sd."totalSalesPaisa", 0)), 0) AS "totalSalesPaisa",
-                COALESCE(SUM(COALESCE(sd."receivablePaisa", 0)), 0) AS "totalReceivablePaisa",
+                COALESCE(SUM(GREATEST(0, ${recExpr})), 0) AS "totalReceivablePaisa",
                 COALESCE(SUM(COALESCE(pd."totalPurchasesPaisa", 0)), 0) AS "totalPurchasesPaisa",
-                COALESCE(SUM(COALESCE(pd."payablePaisa", 0)), 0) AS "totalPayablePaisa"
+                COALESCE(SUM(GREATEST(0, ${payExpr})), 0) AS "totalPayablePaisa"
          ${fromJoin}
          WHERE ${baseConds.join(" AND ")}`,
         baseParams
@@ -225,12 +254,49 @@ partiesRouter.get(
     const party = await resolveParty(orgId, String(req.params.id));
     if (!party) throw notFound("Party not found");
     const partyId = party.id;
-    const [sales, purchases, payments] = await Promise.all([
-      query(`SELECT * FROM "Sale" WHERE "organizationId" = $1 AND "customerId" = $2 ORDER BY "invoiceDate" DESC LIMIT 100`, [orgId, partyId]),
-      query(`SELECT * FROM "Purchase" WHERE "organizationId" = $1 AND "supplierId" = $2 ORDER BY "purchaseDate" DESC LIMIT 100`, [orgId, partyId]),
-      query(`SELECT * FROM "Payment" WHERE "organizationId" = $1 AND "partyId" = $2 ORDER BY "payDate" DESC LIMIT 100`, [orgId, partyId]),
+    const [sales, purchases, payments, unallocRecRow, unallocPayRow, unlinkedRetRow] = await Promise.all([
+      query<any>(`SELECT * FROM "Sale" WHERE "organizationId" = $1 AND "customerId" = $2 ORDER BY "invoiceDate" DESC LIMIT 100`, [orgId, partyId]),
+      query<any>(`SELECT * FROM "Purchase" WHERE "organizationId" = $1 AND "supplierId" = $2 ORDER BY "purchaseDate" DESC LIMIT 100`, [orgId, partyId]),
+      query<any>(`SELECT * FROM "Payment" WHERE "organizationId" = $1 AND "partyId" = $2 ORDER BY "payDate" DESC LIMIT 100`, [orgId, partyId]),
+      queryOne<{ sumUnalloc: number }>(
+        `SELECT COALESCE(SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."alloc", 0))), 0) AS "sumUnalloc"
+         FROM "Payment" pay
+         LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "alloc" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+         WHERE pay."organizationId" = $1 AND pay."partyId" = $2 AND pay."direction" = 'RECEIPT'`,
+        [orgId, partyId]
+      ),
+      queryOne<{ sumUnalloc: number }>(
+        `SELECT COALESCE(SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."alloc", 0))), 0) AS "sumUnalloc"
+         FROM "Payment" pay
+         LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "alloc" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+         WHERE pay."organizationId" = $1 AND pay."partyId" = $2 AND pay."direction" = 'PAYMENT'`,
+        [orgId, partyId]
+      ),
+      queryOne<{ sumCredit: number }>(
+        `SELECT COALESCE(SUM(GREATEST(0, sr."amountPaisa" - COALESCE(rt."ref", 0))), 0) AS "sumCredit"
+         FROM "SalesReturn" sr
+         LEFT JOIN (SELECT "referenceId", SUM("amountPaisa") AS "ref" FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'SALES_RETURN' AND "direction" = -1 GROUP BY "referenceId") rt ON rt."referenceId" = sr."id"
+         WHERE sr."organizationId" = $1 AND sr."customerId" = $2 AND sr."saleId" IS NULL`,
+        [orgId, partyId]
+      ),
     ]);
-    return res.json({ party: serialize(party), sales: serialize(sales), purchases: serialize(purchases), payments: serialize(payments) });
+    const finalSalesDue = sales.filter((s) => s.status === "FINAL").reduce((a, s) => a + Number(s.duePaisa ?? 0), 0);
+    const finalPurchasesDue = purchases.filter((p) => p.status === "FINAL").reduce((a, p) => a + Number(p.duePaisa ?? 0), 0);
+    const receivablePaisa =
+      (!party.openingIsPayable ? Number(party.openingPaisa ?? 0) : 0) +
+      finalSalesDue -
+      Number(unallocRecRow?.sumUnalloc ?? 0) -
+      Number(unlinkedRetRow?.sumCredit ?? 0);
+    const payablePaisa =
+      (party.openingIsPayable ? Number(party.openingPaisa ?? 0) : 0) +
+      finalPurchasesDue -
+      Number(unallocPayRow?.sumUnalloc ?? 0);
+    return res.json({
+      party: serialize({ ...party, receivablePaisa, payablePaisa }),
+      sales: serialize(sales),
+      purchases: serialize(purchases),
+      payments: serialize(payments),
+    });
   })
 );
 
@@ -303,18 +369,19 @@ partiesRouter.delete(
   "/parties/:id",
   requirePermissionKey([PERMISSION_KEYS.CUSTOMER_DELETE, PERMISSION_KEYS.SUPPLIER_DELETE]),
   asyncHandler(async (req, res) => {
-    const id = String(req.params.id);
     const orgId = req.authUser.orgId;
-    const existing = await queryOne(`SELECT "id" FROM "Party" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
+    const existing = await resolveParty(orgId, String(req.params.id));
     if (!existing) throw notFound("Party not found");
+    const id = existing.id;
 
-    const [sales, purchases, payments] = await Promise.all([
+    const [sales, purchases, payments, returns] = await Promise.all([
       queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Sale" WHERE "organizationId" = $1 AND "customerId" = $2`, [orgId, id]),
       queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Purchase" WHERE "organizationId" = $1 AND "supplierId" = $2`, [orgId, id]),
       queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Payment" WHERE "organizationId" = $1 AND "partyId" = $2`, [orgId, id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "SalesReturn" WHERE "organizationId" = $1 AND "customerId" = $2`, [orgId, id]),
     ]);
 
-    if ((sales?.cnt ?? 0) > 0 || (purchases?.cnt ?? 0) > 0 || (payments?.cnt ?? 0) > 0) {
+    if ((sales?.cnt ?? 0) > 0 || (purchases?.cnt ?? 0) > 0 || (payments?.cnt ?? 0) > 0 || (returns?.cnt ?? 0) > 0) {
       await query(`UPDATE "Party" SET "isActive" = false, "updatedById" = $1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $2`, [req.authUser.id, id]);
       await audit({ orgId, actorId: req.authUser.id, action: "PARTY_ARCHIVE", entityType: "PARTY", entityId: id });
       realtime.emitDashboardUpdated({ orgId, entityType: "PARTY", entityId: id, action: "updated" });
@@ -337,7 +404,7 @@ partiesRouter.get(
     if (!party) throw notFound("Customer not found");
     const id = party.id;
 
-    const [sales, saleItems] = await Promise.all([
+    const [sales, saleItems, unallocRecRow, unlinkedRetRow] = await Promise.all([
       query<any>(`SELECT * FROM "Sale" WHERE "organizationId" = $1 AND "customerId" = $2 AND "status" = 'FINAL' ORDER BY "invoiceDate" DESC`, [orgId, id]),
       query<{ saleId: string; productId: string; productName: string; baseKg: number; lineTotalPaisa: number }>(
         `SELECT si."saleId", si."productId", p."nameEn" AS "productName", si."baseKg", si."lineTotalPaisa"
@@ -345,6 +412,25 @@ partiesRouter.get(
          JOIN "Sale" s ON s."id" = si."saleId"
          JOIN "Product" p ON p."id" = si."productId"
          WHERE s."organizationId" = $1 AND s."customerId" = $2 AND s."status" = 'FINAL'`,
+        [orgId, id]
+      ),
+      queryOne<{ unallocPaisa: number }>(
+        `SELECT COALESCE(SUM(GREATEST(0, pay."amountPaisa" - COALESCE(al."allocPaisa", 0))), 0) AS "unallocPaisa"
+         FROM "Payment" pay
+         LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "allocPaisa" FROM "PaymentAllocation" GROUP BY "paymentId") al ON al."paymentId" = pay."id"
+         WHERE pay."organizationId" = $1 AND pay."partyId" = $2 AND pay."direction" = 'RECEIPT'`,
+        [orgId, id]
+      ),
+      queryOne<{ creditPaisa: number }>(
+        `SELECT COALESCE(SUM(GREATEST(0, sr."amountPaisa" - COALESCE(rt."refundedPaisa", 0))), 0) AS "creditPaisa"
+         FROM "SalesReturn" sr
+         LEFT JOIN (
+           SELECT "referenceId", SUM("amountPaisa") AS "refundedPaisa"
+           FROM "AccountTransaction"
+           WHERE "organizationId" = $1 AND "referenceType" = 'SALES_RETURN' AND "direction" = -1
+           GROUP BY "referenceId"
+         ) rt ON rt."referenceId" = sr."id"
+         WHERE sr."organizationId" = $1 AND sr."customerId" = $2 AND sr."saleId" IS NULL`,
         [orgId, id]
       ),
     ]);
@@ -394,8 +480,12 @@ partiesRouter.get(
       segment,
       financials: {
         totalSales: summary.totalValuePaisa,
-        totalPaid: sales.reduce((a, s) => a + Number(s.paidPaisa), 0),
-        outstanding: sales.reduce((a, s) => a + Number(s.duePaisa), 0),
+        totalPaid: sales.reduce((a, s) => a + Number(s.paidPaisa), 0) + Number(unallocRecRow?.unallocPaisa ?? 0),
+        outstanding:
+          (!party.openingIsPayable ? Number(party.openingPaisa ?? 0) : 0) +
+          sales.reduce((a, s) => a + Number(s.duePaisa), 0) -
+          Number(unallocRecRow?.unallocPaisa ?? 0) -
+          Number(unlinkedRetRow?.creditPaisa ?? 0),
       },
       history: sales.map((s) => ({
         id: s.id,

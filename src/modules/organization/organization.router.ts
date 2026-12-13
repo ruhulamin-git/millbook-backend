@@ -17,7 +17,7 @@ import {
   updateUserSchema,
 } from "../../domain/schemas";
 import { audit } from "../../lib/audit";
-import { AppError, asyncHandler, conflict, notFound } from "../../lib/errors";
+import { AppError, asyncHandler, conflict, forbidden, notFound } from "../../lib/errors";
 import { buildPagination, parsePagination } from "../../lib/pagination";
 import { serialize } from "../../lib/serialize";
 import { requireAuth, requirePermissionKey } from "../../middleware/auth";
@@ -171,21 +171,21 @@ organizationRouter.get(
          FROM "Membership" m
          JOIN "User" u ON u."id" = m."userId"
          LEFT JOIN "CustomRole" cr ON cr."id" = m."customRoleId"
-         WHERE ${conds.join(" AND ")}
+         WHERE u."deletedAt" IS NULL AND ${conds.join(" AND ")}
          ORDER BY m."createdAt" ASC
          LIMIT $${params.length - 1} OFFSET $${params.length}`,
         params
       ),
       queryOne<{ total: number }>(
-        `SELECT COUNT(*)::int AS total FROM "Membership" m JOIN "User" u ON u."id" = m."userId" WHERE ${conds.join(" AND ")}`,
+        `SELECT COUNT(*)::int AS total FROM "Membership" m JOIN "User" u ON u."id" = m."userId" WHERE u."deletedAt" IS NULL AND ${conds.join(" AND ")}`,
         countParams
       ),
       queryOne<{ totalCount: number; activeCount: number; ownerCount: number }>(
         `SELECT COUNT(*)::int AS "totalCount",
                 COUNT(*) FILTER (WHERE u."isActive" = true)::int AS "activeCount",
                 COUNT(*) FILTER (WHERE m."role" = 'OWNER')::int AS "ownerCount"
-         FROM "Membership" m JOIN "User" u ON u."id" = m."userId" WHERE m."organizationId" = $1`,
-        [orgId]
+         FROM "Membership" m JOIN "User" u ON u."id" = m."userId" WHERE u."deletedAt" IS NULL AND ${conds.join(" AND ")}`,
+        countParams
       ),
     ]);
 
@@ -237,6 +237,10 @@ organizationRouter.post(
       customRoleId = cr?.id ?? null;
     }
 
+    if (derivedRole === "OWNER" && req.authUser.role !== "OWNER") {
+      throw forbidden("Only an Owner can create another Owner account");
+    }
+
     const userId = newId();
     const hash = await bcrypt.hash(body.password, 12);
     await withTransaction(async (tx) => {
@@ -277,6 +281,10 @@ organizationRouter.put(
       if (!cr) throw notFound("Selected role not found");
       nextRole = cr.name.trim().toLowerCase() === "owner" ? "OWNER" : "MANAGER";
       nextCustomRoleId = cr.id;
+    }
+
+    if ((member.role === "OWNER" || nextRole === "OWNER") && req.authUser.role !== "OWNER") {
+      throw forbidden("Only an Owner can modify Owner accounts or assign the Owner role");
     }
 
     if (member.role === "OWNER" && nextRole !== "OWNER") {
@@ -337,6 +345,10 @@ organizationRouter.patch(
       nextCustomRoleId = cr?.id ?? null;
     }
 
+    if ((member.role === "OWNER" || nextRole === "OWNER") && req.authUser.role !== "OWNER") {
+      throw forbidden("Only an Owner can assign or revoke the Owner role");
+    }
+
     if (member.role === "OWNER" && nextRole !== "OWNER") {
       const cnt = await queryOne<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt FROM "Membership" m JOIN "User" u ON u."id" = m."userId"
@@ -366,6 +378,9 @@ organizationRouter.patch(
     if (!member) throw notFound("User does not belong to this organization");
     const memCount = await queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Membership" WHERE "userId" = $1`, [userId]);
     if ((memCount?.cnt ?? 0) !== 1) throw new Error("Shared user account: manage activation across organizations");
+    if (member.role === "OWNER" && req.authUser.role !== "OWNER") {
+      throw forbidden("Only an Owner can activate or deactivate an Owner account");
+    }
     if (!body.active && userId === req.authUser.id) throw new Error("You cannot deactivate your own account");
     if (!body.active && member.role === "OWNER") {
       const owners = await queryOne<{ cnt: number }>(
@@ -387,8 +402,16 @@ organizationRouter.post(
   asyncHandler(async (req, res) => {
     const userId = String(req.params.id);
     const body = readInput(resetPasswordSchema, req.body ?? {});
-    const member = await queryOne(`SELECT "id" FROM "Membership" WHERE "userId" = $1 AND "organizationId" = $2`, [userId, req.authUser.orgId]);
+    const member = await queryOne<{ id: string; role: string }>(
+      `SELECT "id", "role" FROM "Membership" WHERE "userId" = $1 AND "organizationId" = $2`,
+      [userId, req.authUser.orgId]
+    );
     if (!member) throw notFound("User does not belong to this organization");
+    if (member.role === "OWNER" && req.authUser.role !== "OWNER") {
+      throw forbidden("Only an Owner can reset an Owner password");
+    }
+    const memCount = await queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "Membership" WHERE "userId" = $1`, [userId]);
+    if ((memCount?.cnt ?? 0) !== 1) throw new Error("Shared user account: password reset must be done by the user directly");
     const tempPassword = body.password?.trim() || generateTempPassword();
     await query(`UPDATE "User" SET "passwordHash" = $1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $2`, [await bcrypt.hash(tempPassword, 12), userId]);
     await audit({ orgId: req.authUser.orgId, actorId: req.authUser.id, action: "USER_PASSWORD_RESET", entityType: "USER", entityId: userId });

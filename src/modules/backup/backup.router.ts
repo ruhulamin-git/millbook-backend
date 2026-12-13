@@ -110,6 +110,7 @@ function tryPgDump(): Promise<Buffer | null> {
     };
 
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.stderr?.resume();
     child.on("error", () => done(null));
     child.on("close", (code) => {
       if (code === 0 && chunks.length > 0) {
@@ -122,10 +123,10 @@ function tryPgDump(): Promise<Buffer | null> {
 }
 
 /**
- * Pure-Node consistent PostgreSQL SQL dump fallback (works in any container without pg_dump
- * or when local pg_dump version differs from managed PostgreSQL like Neon).
+ * Pure-Node consistent PostgreSQL SQL dump scoped strictly to `orgId` (multi-tenant safe)
+ * and excluding raw `passwordHash` secrets.
  */
-async function generatePureSqlDump(): Promise<string> {
+async function generateOrgSqlDump(orgId: string): Promise<string> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -143,11 +144,10 @@ async function generatePureSqlDump(): Promise<string> {
 
     const lines: string[] = [
       `-- ============================================================`,
-      `-- MillBooks Full Database Backup (Point-in-Time Consistent SQL Dump)`,
-      `-- Database : ${dbName}`,
-      `-- Exported : ${new Date().toISOString()}`,
-      `-- Tables   : ${tableNames.length}`,
-      `-- Restore  : psql -U postgres -d ${dbName} < <backup-file.sql>`,
+      `-- MillBooks Organization Database Backup (Tenant-Scoped SQL Snapshot)`,
+      `-- Database     : ${dbName}`,
+      `-- Organization : ${orgId}`,
+      `-- Exported     : ${new Date().toISOString()}`,
       `-- ============================================================`,
       ``,
       `BEGIN;`,
@@ -155,11 +155,17 @@ async function generatePureSqlDump(): Promise<string> {
       ``,
     ];
 
-    if (tableNames.length > 0) {
-      const quotedAll = tableNames.map((t) => `"public"."${t}"`).join(", ");
-      lines.push(`TRUNCATE TABLE ${quotedAll} RESTART IDENTITY CASCADE;`);
-      lines.push(``);
-    }
+    // Child tables that link to org via parent table FK rather than direct organizationId column
+    const parentScopedSql: Record<string, string> = {
+      Organization: `SELECT * FROM "public"."Organization" WHERE "id" = $1`,
+      User: `SELECT DISTINCT u.* FROM "public"."User" u JOIN "public"."Membership" m ON m."userId" = u."id" WHERE m."organizationId" = $1`,
+      SaleItem: `SELECT si.* FROM "public"."SaleItem" si JOIN "public"."Sale" s ON s."id" = si."saleId" WHERE s."organizationId" = $1`,
+      SalesReturnItem: `SELECT sri.* FROM "public"."SalesReturnItem" sri JOIN "public"."SalesReturn" sr ON sr."id" = sri."salesReturnId" WHERE sr."organizationId" = $1`,
+      PurchaseItem: `SELECT pi.* FROM "public"."PurchaseItem" pi JOIN "public"."Purchase" p ON p."id" = pi."purchaseId" WHERE p."organizationId" = $1`,
+      ProductionOutput: `SELECT po.* FROM "public"."ProductionOutput" po JOIN "public"."ProductionBatch" b ON b."id" = po."batchId" WHERE b."organizationId" = $1`,
+      StockTakeItem: `SELECT sti.* FROM "public"."StockTakeItem" sti JOIN "public"."StockTake" st ON st."id" = sti."stockTakeId" WHERE st."organizationId" = $1`,
+      PaymentAllocation: `SELECT pa.* FROM "public"."PaymentAllocation" pa JOIN "public"."Payment" p ON p."id" = pa."paymentId" WHERE p."organizationId" = $1`,
+    };
 
     for (const table of tableNames) {
       const colRes = await client.query<{
@@ -176,25 +182,32 @@ async function generatePureSqlDump(): Promise<string> {
       const cols = colRes.rows;
       if (cols.length === 0) continue;
 
-      const dataRes = await client.query<Record<string, unknown>>(`SELECT * FROM "public"."${table}"`);
-      lines.push(`-- Table: ${table} (${dataRes.rows.length} rows)`);
+      const hasOrgCol = cols.some((c) => c.column_name === "organizationId");
+      let dataRes: { rows: Record<string, unknown>[] };
+      if (parentScopedSql[table]) {
+        dataRes = await client.query<Record<string, unknown>>(parentScopedSql[table], [orgId]);
+      } else if (hasOrgCol) {
+        dataRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM "public"."${table}" WHERE "organizationId" = $1`,
+          [orgId]
+        );
+      } else {
+        continue; // Never dump unscoped/unknown tables across tenants
+      }
 
+      lines.push(`-- Table: ${table} (${dataRes.rows.length} rows)`);
       if (dataRes.rows.length > 0) {
         const colList = cols.map((c) => `"${c.column_name}"`).join(", ");
         for (const row of dataRes.rows) {
-          const vals = cols.map((c) => toSqlLiteral(row[c.column_name], c.udt_name)).join(", ");
-          lines.push(`INSERT INTO "public"."${table}" (${colList}) VALUES (${vals});`);
+          const vals = cols
+            .map((c) => {
+              const rawVal = table === "User" && c.column_name === "passwordHash" ? "[REDACTED]" : row[c.column_name];
+              return toSqlLiteral(rawVal, c.udt_name);
+            })
+            .join(", ");
+          lines.push(`INSERT INTO "public"."${table}" (${colList}) VALUES (${vals}) ON CONFLICT DO NOTHING;`);
         }
       }
-
-      for (const c of cols) {
-        if (c.column_default && c.column_default.includes("nextval(")) {
-          lines.push(
-            `SELECT setval(pg_get_serial_sequence('"public"."${table}"', '${c.column_name}'), COALESCE((SELECT MAX("${c.column_name}") FROM "public"."${table}"), 1), EXISTS(SELECT 1 FROM "public"."${table}"));`
-          );
-        }
-      }
-
       lines.push(``);
     }
 
@@ -255,16 +268,11 @@ backupRouter.get(
       throw forbidden("Only Owner (Super Admin) can download full database backups");
     }
 
-    const filename = `millbooks-db-backup-${formatStamp(new Date())}.sql`;
-
-    let dumpBuffer = await tryPgDump();
-    let engine = "pg_dump";
-
-    if (!dumpBuffer) {
-      const sqlText = await generatePureSqlDump();
-      dumpBuffer = Buffer.from(sqlText, "utf8");
-      engine = "sql-snapshot";
-    }
+    const filename = `millbooks-org-backup-${formatStamp(new Date())}.sql`;
+    // Always generate tenant-scoped SQL dump so one organization can never export another organization's rows or password hashes
+    const sqlText = await generateOrgSqlDump(req.authUser.orgId);
+    const dumpBuffer = Buffer.from(sqlText, "utf8");
+    const engine = "tenant-sql-snapshot";
 
     res.setHeader("Content-Type", "application/sql; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
@@ -322,61 +330,104 @@ backupRouter.post(
     try {
       await client.query("BEGIN");
 
-      // Discover all public business tables (excluding core preserved system/config tables)
-      const tablesRes = await client.query<{ tablename: string }>(
-        `SELECT tablename
-         FROM pg_tables
-         WHERE schemaname = 'public'
-           AND tablename <> ALL($1::text[])
-         ORDER BY tablename ASC`,
-        [PRESERVED_TABLES]
+      // Tenant-scoped reset: delete operational & financial rows ONLY for `admin.orgId` (preserves all other organizations)
+      const orgScopedDeleteOrder = [
+        `DELETE FROM "PaymentAllocation" WHERE "paymentId" IN (SELECT "id" FROM "Payment" WHERE "organizationId" = $1)`,
+        `DELETE FROM "SalesReturnItem" WHERE "salesReturnId" IN (SELECT "id" FROM "SalesReturn" WHERE "organizationId" = $1)`,
+        `DELETE FROM "SaleItem" WHERE "saleId" IN (SELECT "id" FROM "Sale" WHERE "organizationId" = $1)`,
+        `DELETE FROM "PurchaseItem" WHERE "purchaseId" IN (SELECT "id" FROM "Purchase" WHERE "organizationId" = $1)`,
+        `DELETE FROM "ProductionOutput" WHERE "batchId" IN (SELECT "id" FROM "ProductionBatch" WHERE "organizationId" = $1)`,
+        `DELETE FROM "StockTakeItem" WHERE "stockTakeId" IN (SELECT "id" FROM "StockTake" WHERE "organizationId" = $1)`,
+        `DELETE FROM "AccountTransaction" WHERE "organizationId" = $1`,
+        `DELETE FROM "AccountTransfer" WHERE "organizationId" = $1`,
+        `DELETE FROM "BankReconciliation" WHERE "organizationId" = $1`,
+        `DELETE FROM "SalaryPayment" WHERE "organizationId" = $1`,
+        `DELETE FROM "Salary" WHERE "organizationId" = $1`,
+        `DELETE FROM "Expense" WHERE "organizationId" = $1`,
+        `DELETE FROM "Payment" WHERE "organizationId" = $1`,
+        `DELETE FROM "SalesReturn" WHERE "organizationId" = $1`,
+        `DELETE FROM "Sale" WHERE "organizationId" = $1`,
+        `DELETE FROM "Purchase" WHERE "organizationId" = $1`,
+        `DELETE FROM "ProductionBatch" WHERE "organizationId" = $1`,
+        `DELETE FROM "StockTake" WHERE "organizationId" = $1`,
+        `DELETE FROM "InventoryMovement" WHERE "organizationId" = $1`,
+        `DELETE FROM "InventoryBalance" WHERE "organizationId" = $1`,
+        `DELETE FROM "Product" WHERE "organizationId" = $1`,
+        `DELETE FROM "ProductCategory" WHERE "organizationId" = $1`,
+        `DELETE FROM "ExpenseCategory" WHERE "organizationId" = $1`,
+        `DELETE FROM "Party" WHERE "organizationId" = $1`,
+        `DELETE FROM "PartySequence" WHERE "organizationId" = $1`,
+        `DELETE FROM "InvoiceSequence" WHERE "organizationId" = $1`,
+        `DELETE FROM "InvestorPayout" WHERE "organizationId" = $1`,
+        `DELETE FROM "InvestorPayoutAgreement" WHERE "organizationId" = $1`,
+        `DELETE FROM "InvestorCapitalTransaction" WHERE "organizationId" = $1`,
+        `DELETE FROM "Investor" WHERE "organizationId" = $1`,
+        `DELETE FROM "DailyClosing" WHERE "organizationId" = $1`,
+        `DELETE FROM "CorrectionRequest" WHERE "organizationId" = $1`,
+        `DELETE FROM "Alert" WHERE "organizationId" = $1`,
+        `DELETE FROM "Notification" WHERE "organizationId" = $1`,
+        `DELETE FROM "FinancialAccount" WHERE "organizationId" = $1`,
+      ];
+      for (const sql of orgScopedDeleteOrder) {
+        await client.query(sql, [admin.orgId]);
+      }
+
+      // Clear stale product pricing profiles ONLY for this organization
+      await client.query(`DELETE FROM "AppSetting" WHERE "organizationId" = $1 AND "key" LIKE 'PRICING_%'`, [admin.orgId]);
+
+      // Restore default Cash & Bank accounts and default categories for this organization
+      await client.query(
+        `INSERT INTO "FinancialAccount" ("id", "organizationId", "name", "type", "openingPaisa")
+         VALUES ($1, $2, 'Cash in hand', 'CASH'::"AccountType", 0),
+                ($3, $2, 'Bank account', 'BANK'::"AccountType", 0)
+         ON CONFLICT ("organizationId", "name") DO NOTHING`,
+        [newId(), admin.orgId, newId()]
       );
-      const businessTables = tablesRes.rows.map((r) => r.tablename);
-
-      if (businessTables.length > 0) {
-        const quoted = businessTables.map((t) => `"public"."${t}"`).join(", ");
-        await client.query(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
-      }
-
-      // Clear stale product pricing profiles stored in AppSetting
-      await client.query(`DELETE FROM "AppSetting" WHERE "key" LIKE 'PRICING_%'`);
-
-      // Re-create clean zero-balance default Cash & Bank accounts for each preserved organization
-      const orgsRes = await client.query<{ id: string }>(`SELECT "id" FROM "Organization"`);
-      for (const org of orgsRes.rows) {
-        await client.query(
-          `INSERT INTO "FinancialAccount" ("id", "organizationId", "name", "type", "openingPaisa")
-           VALUES ($1, $2, 'Cash in hand', 'CASH'::"AccountType", 0),
-                  ($3, $2, 'Bank account', 'BANK'::"AccountType", 0)
-           ON CONFLICT ("organizationId", "name") DO NOTHING`,
-          [newId(), org.id, newId()]
-        );
-      }
+      await client.query(
+        `INSERT INTO "ProductCategory" ("id", "organizationId", "name")
+         VALUES ($1, $4, 'Raw'), ($2, $4, 'Finished'), ($3, $4, 'By-product')
+         ON CONFLICT ("organizationId", "name") DO NOTHING`,
+        [newId(), newId(), newId(), admin.orgId]
+      );
+      await client.query(
+        `INSERT INTO "ExpenseCategory" ("id", "organizationId", "name", "code", "pnlGroup", "direction")
+         VALUES ($1, $4, 'Electricity & Fuel', '5110', 'DIRECT_PRODUCTION', 'EXPENSE'),
+                ($2, $4, 'Staff Salaries', '6110', 'ADMIN', 'EXPENSE'),
+                ($3, $4, 'General Overhead', '6120', 'FACTORY_OVERHEAD', 'EXPENSE')
+         ON CONFLICT ("organizationId", "name") DO NOTHING`,
+        [newId(), newId(), newId(), admin.orgId]
+      );
 
       let removedStaffCount = 0;
       if (!keepOtherStaff) {
-        // Remove all non-Owner memberships (never the current logged-in caller)
-        await client.query(
+        // Remove non-Owner memberships ONLY within this organization
+        const removedMems = await client.query<{ userId: string }>(
           `DELETE FROM "Membership"
-           WHERE "userId" <> $1
-             AND "role" <> 'OWNER'`,
-          [admin.id]
+           WHERE "organizationId" = $1
+             AND "userId" <> $2
+             AND "role" <> 'OWNER'
+           RETURNING "userId"`,
+          [admin.orgId, admin.id]
         );
-
-        // Delete every user except Owner accounts (and never the current logged-in caller)
-        const delUsersRes = await client.query<{ id: string }>(
-          `DELETE FROM "User" u
-           WHERE u."id" <> $1
-             AND NOT EXISTS (
-               SELECT 1 FROM "Membership" m
-               WHERE m."userId" = u."id"
-                 AND m."role" = 'OWNER'
-             )
-           RETURNING u."id"`,
-          [admin.id]
-        );
-        removedStaffCount = delUsersRes.rows.length;
+        const orphanCandidateIds = removedMems.rows.map((r) => r.userId);
+        if (orphanCandidateIds.length > 0) {
+          const delUsersRes = await client.query<{ id: string }>(
+            `DELETE FROM "User" u
+             WHERE u."id" = ANY($1::text[])
+               AND NOT EXISTS (SELECT 1 FROM "Membership" m WHERE m."userId" = u."id")
+             RETURNING u."id"`,
+            [orphanCandidateIds]
+          );
+          removedStaffCount = delUsersRes.rows.length;
+        }
       }
+
+      // Write post-reset audit log entry inside the transaction
+      await client.query(
+        `INSERT INTO "AuditLog" ("id","organizationId","actorId","actorRole","action","entityType","entityId","reason")
+         VALUES ($1,$2,$3,'OWNER','SYSTEM_RESET','ORGANIZATION',$2,'Owner confirmed full organization data reset')`,
+        [newId(), admin.orgId, admin.id]
+      );
 
       await client.query("COMMIT");
 
@@ -390,7 +441,7 @@ backupRouter.post(
         ok: true,
         message: "All mill operational and financial data has been permanently reset. System is now fresh.",
         data: {
-          wipedTables: businessTables.length,
+          wipedTables: orgScopedDeleteOrder.length,
           removedStaffCount,
           keptOtherStaff: keepOtherStaff,
         },

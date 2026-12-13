@@ -53,7 +53,7 @@ export async function getPricingOverview(orgId: string): Promise<{
     query<{ amountPaisa: number; catName: string; pnlGroup: string }>(
       `SELECT e."amountPaisa", c."name" AS "catName", c."pnlGroup"
        FROM "Expense" e JOIN "ExpenseCategory" c ON c."id" = e."categoryId"
-       WHERE e."organizationId" = $1 AND e."expenseDate" >= $2::date`,
+       WHERE e."organizationId" = $1 AND c."direction" = 'EXPENSE' AND e."expenseDate" >= $2::date`,
       [orgId, startStr]
     ),
   ]);
@@ -433,7 +433,13 @@ productsRouter.post(
     }
 
     let categoryId = input.categoryId;
-    if (!categoryId) {
+    if (categoryId) {
+      const cat = await queryOne<{ id: string }>(
+        `SELECT "id" FROM "ProductCategory" WHERE "id" = $1 AND "organizationId" = $2 LIMIT 1`,
+        [categoryId, orgId]
+      );
+      if (!cat) throw new Error("Selected product category not found in your organization");
+    } else {
       const catName = type === "RAW_MATERIAL" ? "Raw" : type === "FINISHED_GOOD" ? "Finished" : "By-product";
       categoryId = (await queryOne<{ id: string }>(`SELECT "id" FROM "ProductCategory" WHERE "organizationId" = $1 AND "name" = $2 LIMIT 1`, [orgId, catName]))?.id;
     }
@@ -495,6 +501,13 @@ productsRouter.patch(
     const body = readInput(updateProductSchema, req.body);
     const existing = await queryOne(`SELECT "id" FROM "Product" WHERE "id" = $1 AND "organizationId" = $2`, [id, req.authUser.orgId]);
     if (!existing) throw notFound("Product not found");
+    if (body.categoryId) {
+      const cat = await queryOne<{ id: string }>(
+        `SELECT "id" FROM "ProductCategory" WHERE "id" = $1 AND "organizationId" = $2 LIMIT 1`,
+        [body.categoryId, req.authUser.orgId]
+      );
+      if (!cat) throw new Error("Selected product category not found in your organization");
+    }
 
     const updated = await queryOne(
       `UPDATE "Product"
@@ -528,6 +541,7 @@ productsRouter.patch(
       ]
     );
     await audit({ orgId: req.authUser.orgId, actorId: req.authUser.id, action: "PRODUCT_UPDATE", entityType: "PRODUCT", entityId: id });
+    realtime.emitStockUpdated({ orgId: req.authUser.orgId, productIds: [id], reason: "PRODUCT_UPDATE" });
     return res.json({ ok: true, product: serialize(updated) });
   })
 );
@@ -541,21 +555,27 @@ productsRouter.delete(
     const existing = await queryOne(`SELECT "id" FROM "Product" WHERE "id" = $1 AND "organizationId" = $2`, [id, orgId]);
     if (!existing) throw notFound("Product not found");
 
-    const [moves, sales, purchases] = await Promise.all([
+    const [moves, sales, purchases, prodOuts, takeItems, retItems] = await Promise.all([
       queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "InventoryMovement" WHERE "organizationId" = $1 AND "productId" = $2`, [orgId, id]),
       queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "SaleItem" WHERE "productId" = $1`, [id]),
       queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "PurchaseItem" WHERE "productId" = $1`, [id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "ProductionOutput" WHERE "productId" = $1`, [id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "StockTakeItem" WHERE "productId" = $1`, [id]),
+      queryOne<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM "SalesReturnItem" WHERE "productId" = $1`, [id]),
     ]);
-    if ((moves?.cnt ?? 0) > 0 || (sales?.cnt ?? 0) > 0 || (purchases?.cnt ?? 0) > 0) {
+    if ((moves?.cnt ?? 0) > 0 || (sales?.cnt ?? 0) > 0 || (purchases?.cnt ?? 0) > 0 || (prodOuts?.cnt ?? 0) > 0 || (takeItems?.cnt ?? 0) > 0 || (retItems?.cnt ?? 0) > 0) {
       await query(`UPDATE "Product" SET "isActive" = false, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $1`, [id]);
       await audit({ orgId, actorId: req.authUser.id, action: "PRODUCT_ARCHIVE", entityType: "PRODUCT", entityId: id });
+      realtime.emitStockUpdated({ orgId, productIds: [id], reason: "PRODUCT_ARCHIVE" });
       return res.json({ ok: true, archived: true });
     }
     await withTransaction(async (tx) => {
+      await query(`DELETE FROM "AppSetting" WHERE "organizationId" = $1 AND "key" = $2`, [orgId, `PRICING_PROFILE:${id}`], tx);
       await query(`DELETE FROM "InventoryBalance" WHERE "organizationId" = $1 AND "productId" = $2`, [orgId, id], tx);
       await query(`DELETE FROM "Product" WHERE "id" = $1`, [id], tx);
     });
     await audit({ orgId, actorId: req.authUser.id, action: "PRODUCT_DELETE", entityType: "PRODUCT", entityId: id });
+    realtime.emitStockUpdated({ orgId, productIds: [id], reason: "PRODUCT_DELETE" });
     return res.json({ ok: true, deleted: true });
   })
 );
@@ -576,13 +596,14 @@ productsRouter.put(
        ON CONFLICT ("organizationId","key") DO UPDATE SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP`,
       [req.authUser.orgId, DEFAULT_KEY, value]
     );
+    await audit({ orgId: req.authUser.orgId, actorId: req.authUser.id, action: "PRICING_DEFAULTS_UPDATE", entityType: "SETTINGS", entityId: DEFAULT_KEY });
     return res.json({ ok: true });
   })
 );
 
 productsRouter.patch(
   "/pricing/:productId/rate",
-  requirePermission(canManagePricing),
+  requirePermissionKey(PERMISSION_KEYS.PRICING_EDIT_RATE),
   asyncHandler(async (req, res) => {
     const product = await queryOne<{ id: string }>(`SELECT "id" FROM "Product" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.productId), req.authUser.orgId]);
     if (!product) throw notFound("Product not found");

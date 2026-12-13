@@ -151,6 +151,9 @@ rolesRouter.post(
   asyncHandler(async (req, res) => {
     const orgId = req.authUser.orgId;
     const body = readInput(createRoleSchema, req.body);
+    if (isOwnerRoleName(body.name)) {
+      throw new AppError("Role names 'Owner' and 'Super Admin' are reserved", 400, "PROTECTED_ROLE");
+    }
     const dup = await queryOne<{ id: string }>(
       `SELECT "id" FROM "CustomRole" WHERE "organizationId" = $1 AND LOWER("name") = LOWER($2) LIMIT 1`,
       [orgId, body.name]
@@ -191,6 +194,9 @@ rolesRouter.put(
     if (!existing) throw notFound("Role not found");
     if (isOwnerRoleName(existing.name) && body.name && body.name !== existing.name) {
       throw new AppError("The Owner role cannot be renamed", 400, "PROTECTED_ROLE");
+    }
+    if (body.name && !isOwnerRoleName(existing.name) && isOwnerRoleName(body.name)) {
+      throw new AppError("Role names 'Owner' and 'Super Admin' are reserved", 400, "PROTECTED_ROLE");
     }
     if (body.name && body.name.toLowerCase() !== existing.name.toLowerCase()) {
       const dup = await queryOne<{ id: string }>(
@@ -280,6 +286,19 @@ rolesRouter.delete(
     if (!existing) throw notFound("Role not found");
     if (existing.isSystemDefault || isOwnerRoleName(existing.name)) {
       throw new AppError("Default system roles cannot be deleted", 400, "PROTECTED_ROLE");
+    }
+    const assigned = await queryOne<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt
+       FROM "Membership" m JOIN "User" u ON u."id" = m."userId"
+       WHERE m."organizationId" = $1 AND m."customRoleId" = $2 AND u."deletedAt" IS NULL`,
+      [orgId, id]
+    );
+    if ((assigned?.cnt ?? 0) > 0) {
+      throw new AppError(
+        `Cannot delete role "${existing.name}": ${assigned?.cnt} user(s) are assigned to it. Reassign them first.`,
+        409,
+        "ROLE_IN_USE"
+      );
     }
     await withTransaction(async (tx) => {
       await query(`UPDATE "Membership" SET "customRoleId" = NULL WHERE "organizationId" = $1 AND "customRoleId" = $2`, [orgId, id], tx);

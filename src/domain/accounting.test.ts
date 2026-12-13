@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { toPaisa, fromPaisa, addPaisa, subPaisa, mulPaisaQty, pctOf, lineTotalPaisa, formatBDT } from "./money";
 import { weightedAvgCost, calcProfit, calcROI } from "./finance";
 import { canApproveClosing, canManageUsers, canMutate, canCreateSale } from "./permissions";
+import { computeIssueCost } from "../lib/inventory";
 
 describe("accounting — money edge cases", () => {
   it("rounds half-paisa safely (no float drift)", () => {
@@ -36,6 +37,29 @@ describe("accounting — weighted average cost", () => {
   });
   it("is safe at zero quantity", () => {
     expect(weightedAvgCost(0, 0, 0, 0)).toBe(0);
+  });
+  it("computeIssueCost leaves exact 0 paisa when stock is fully depleted (zero rounding drift)", () => {
+    // 3,000 kg pool valued at 12,234,910 paisa (avg 4078.3033 paisa/kg)
+    let qty = 3000;
+    let val = 12_234_910;
+    let issuedVal = 0;
+    // Sell 3 partial lots of 1,000 kg each
+    for (let i = 0; i < 3; i++) {
+      const res = computeIssueCost(qty, val, 1000);
+      qty -= 1000;
+      val -= res.totalCostPaisa;
+      issuedVal += res.totalCostPaisa;
+    }
+    expect(qty).toBe(0);
+    expect(val).toBe(0); // NEVER negative, NEVER dust paisa
+    expect(issuedVal).toBe(12_234_910); // Exact 100% cost conservation
+  });
+  it("computeIssueCost handles crore-scale pools without float error", () => {
+    // 250,000 kg (250 MT) valued at ৳1,01,95,758.33 (1,019,575,833 paisa)
+    const totalVal = 1_019_575_833;
+    const part1 = computeIssueCost(250_000, totalVal, 100_000);
+    const part2 = computeIssueCost(150_000, totalVal - part1.totalCostPaisa, 150_000);
+    expect(part1.totalCostPaisa + part2.totalCostPaisa).toBe(totalVal);
   });
 });
 

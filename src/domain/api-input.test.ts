@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { investorCreateInput, investorUpdateInput, paymentInput, readInput, saleInput, transferInput } from "./api-input";
+import { investorCreateInput, investorUpdateInput, paymentInput, productionInput, readInput, saleInput, transferInput } from "./api-input";
+import { getDateFilter } from "./date-filter";
 import { createPartySchema, updatePartySchema } from "./schemas";
 
 describe("financial API validation", () => {
@@ -33,5 +34,20 @@ describe("financial API validation", () => {
     expect(readInput(investorUpdateInput, { name: "Karim Updated", phone: "01912345678", status: "ACTIVE" }).phone).toBe("01912345678");
     expect(readInput(investorUpdateInput, { phone: "" }).phone).toBeNull();
     expect(() => readInput(investorUpdateInput, { phone: "12345" })).toThrow(/11 digits/);
+  });
+  it("rejects zero-kg production outputs and handles invalid date filter strings safely", () => {
+    expect(() =>
+      readInput(productionInput, {
+        batchDate: "2026-12-13",
+        wheatProductId: "w-1",
+        wheatKg: 1000,
+        outputs: [{ productId: "p-1", qtyKg: 0 }],
+      })
+    ).toThrow(/qtyKg/);
+
+    expect(getDateFilter({ fromDate: "not-a-date", toDate: "2026-99-99" })).toBeUndefined();
+    const validRange = getDateFilter({ fromDate: "2026-12-01", toDate: "2026-12-13" });
+    expect(validRange?.gte?.toISOString().slice(0, 10)).toBe("2026-12-01");
+    expect(validRange?.lte?.toISOString().slice(0, 10)).toBe("2026-12-13");
   });
 });

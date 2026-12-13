@@ -13,6 +13,7 @@ import { requireAuth, requirePermission, requirePermissionKey } from "../../midd
 import { realtime } from "../../realtime/socket";
 import { voidSaleTx } from "../sales/sales.router";
 import { voidPurchaseTx } from "../purchases/purchases.router";
+import { deletePaymentTx } from "../finance/finance.router";
 
 async function resolveAndSnapshotEntity(
   orgId: string,
@@ -169,49 +170,30 @@ governanceRouter.post(
   asyncHandler(async (req, res) => {
     const body = readInput(correctionDecisionSchema, req.body);
     const orgId = req.authUser.orgId;
+    let stockProductIds: string[] = [];
     const updated = await withTransaction(async (tx) => {
-      const existing = await queryOne<any>(`SELECT * FROM "CorrectionRequest" WHERE "id" = $1 AND "organizationId" = $2`, [String(req.params.id), orgId], tx);
+      const existing = await queryOne<any>(
+        `SELECT * FROM "CorrectionRequest" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`,
+        [String(req.params.id), orgId],
+        tx
+      );
       if (!existing) throw notFound("Correction request not found");
       if (existing.status !== "PENDING") throw new Error("Request already decided");
       if (body.approve) {
         const proposed = JSON.parse(existing.proposedJson || "{}") as { action?: string };
         if (proposed.action === "VOID") {
           if (existing.entityType === "SALE") {
-            await voidSaleTx(tx, { orgId, saleId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
+            const s = await voidSaleTx(tx, { orgId, saleId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
+            stockProductIds = s.items.map((i: any) => i.productId);
           } else if (existing.entityType === "PURCHASE") {
-            await voidPurchaseTx(tx, { orgId, purchaseId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
+            const p = await voidPurchaseTx(tx, { orgId, purchaseId: existing.entityId, userId: req.authUser.id, reason: existing.reason });
+            stockProductIds = p.items.map((i: any) => i.productId);
           } else if (existing.entityType === "PAYMENT") {
-            const pay = await queryOne<any>(`SELECT * FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [existing.entityId, orgId], tx);
-            if (!pay) throw notFound("Payment record no longer exists");
-            await assertDateUnlocked(orgId, String(pay.payDate).slice(0, 10));
-            const allocs = await query<{ id: string; saleId: string | null; purchaseId: string | null; amountPaisa: number }>(
-              `SELECT "id","saleId","purchaseId","amountPaisa" FROM "PaymentAllocation" WHERE "paymentId" = $1`,
-              [pay.id],
-              tx
-            );
-            for (const al of allocs) {
-              const amt = Number(al.amountPaisa);
-              if (al.saleId) {
-                await query(
-                  `UPDATE "Sale" SET "paidPaisa" = GREATEST(0, "paidPaisa" - $1), "duePaisa" = "totalPaisa" - GREATEST(0, "paidPaisa" - $1) WHERE "id" = $2 AND "organizationId" = $3`,
-                  [amt, al.saleId, orgId],
-                  tx
-                );
-              } else if (al.purchaseId) {
-                await query(
-                  `UPDATE "Purchase" SET "paidPaisa" = GREATEST(0, "paidPaisa" - $1), "duePaisa" = "totalPaisa" - GREATEST(0, "paidPaisa" - $1) WHERE "id" = $2 AND "organizationId" = $3`,
-                  [amt, al.purchaseId, orgId],
-                  tx
-                );
-              }
-            }
-            await query(`DELETE FROM "PaymentAllocation" WHERE "paymentId" = $1`, [pay.id], tx);
-            await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'PAYMENT' AND "referenceId" = $2`, [orgId, pay.id], tx);
-            await query(`DELETE FROM "Payment" WHERE "id" = $1 AND "organizationId" = $2`, [pay.id, orgId], tx);
+            await deletePaymentTx(tx, { orgId, paymentId: existing.entityId });
           } else if (existing.entityType === "EXPENSE") {
-            const exp = await queryOne<any>(`SELECT * FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [existing.entityId, orgId], tx);
+            const exp = await queryOne<any>(`SELECT * FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2 FOR UPDATE`, [existing.entityId, orgId], tx);
             if (!exp) throw notFound("Expense record no longer exists");
-            await assertDateUnlocked(orgId, String(exp.expenseDate).slice(0, 10));
+            await assertDateUnlocked(orgId, String(exp.expenseDate).slice(0, 10), true, tx);
             await query(`DELETE FROM "SalaryPayment" WHERE "organizationId" = $1 AND "expenseId" = $2`, [orgId, exp.id], tx);
             await query(`DELETE FROM "AccountTransaction" WHERE "organizationId" = $1 AND "referenceType" = 'EXPENSE' AND "referenceId" = $2`, [orgId, exp.id], tx);
             await query(`DELETE FROM "Expense" WHERE "id" = $1 AND "organizationId" = $2`, [exp.id, orgId], tx);
@@ -236,6 +218,9 @@ governanceRouter.post(
     realtime.emitApprovalDecided({ orgId, kind: "CORRECTION", entityId: updated.id, status: body.approve ? "APPROVED" : "REJECTED", actorName: req.authUser.name });
     if (body.approve) {
       realtime.emitDashboardUpdated({ orgId, entityType: updated.entityType, entityId: updated.entityId, action: "voided" });
+      if (stockProductIds.length > 0) {
+        realtime.emitStockUpdated({ orgId, productIds: stockProductIds, reason: "CORRECTION_VOID" });
+      }
     }
     return res.json({ ok: true, correction: serialize(updated) });
   })
