@@ -73,6 +73,85 @@ export async function deletePaymentTx(tx: DbClient, input: { orgId: string; paym
 
 export const financeRouter = Router();
 
+async function computePartyBalancesMap(
+  orgId: string,
+  partyIds: string[]
+): Promise<Map<string, { receivablePaisa: number; payablePaisa: number }>> {
+  const uniqueIds = Array.from(new Set(partyIds.filter(Boolean)));
+  const map = new Map<string, { receivablePaisa: number; payablePaisa: number }>();
+  if (uniqueIds.length === 0) return map;
+
+  const [partyRows, saleDueRows, purchDueRows, unallocRows, unlinkedRetRows] = await Promise.all([
+    query<{ id: string; openingPaisa: number; openingIsPayable: boolean }>(
+      `SELECT "id", COALESCE("openingPaisa", 0) AS "openingPaisa", COALESCE("openingIsPayable", false) AS "openingIsPayable"
+       FROM "Party" WHERE "organizationId" = $1 AND "id" = ANY($2::text[])`,
+      [orgId, uniqueIds]
+    ),
+    query<{ partyId: string; due: number }>(
+      `SELECT "customerId" AS "partyId", COALESCE(SUM("duePaisa"), 0) AS "due"
+       FROM "Sale" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "customerId" = ANY($2::text[])
+       GROUP BY "customerId"`,
+      [orgId, uniqueIds]
+    ),
+    query<{ partyId: string; due: number }>(
+      `SELECT "supplierId" AS "partyId", COALESCE(SUM("duePaisa"), 0) AS "due"
+       FROM "Purchase" WHERE "organizationId" = $1 AND "status" = 'FINAL' AND "supplierId" = ANY($2::text[])
+       GROUP BY "supplierId"`,
+      [orgId, uniqueIds]
+    ),
+    query<{ partyId: string; direction: string; unalloc: number }>(
+      `SELECT p."partyId", p."direction",
+              COALESCE(SUM(GREATEST(0, p."amountPaisa" - COALESCE(pa."alloc", 0))), 0) AS "unalloc"
+       FROM "Payment" p
+       LEFT JOIN (SELECT "paymentId", SUM("amountPaisa") AS "alloc" FROM "PaymentAllocation" GROUP BY "paymentId") pa
+         ON pa."paymentId" = p."id"
+       WHERE p."organizationId" = $1 AND p."partyId" = ANY($2::text[])
+       GROUP BY p."partyId", p."direction"`,
+      [orgId, uniqueIds]
+    ),
+    query<{ partyId: string; credit: number }>(
+      `SELECT sr."customerId" AS "partyId",
+              COALESCE(SUM(GREATEST(0, sr."amountPaisa" - COALESCE(rt."refundedPaisa", 0))), 0) AS "credit"
+       FROM "SalesReturn" sr
+       LEFT JOIN (
+         SELECT "referenceId", SUM("amountPaisa") AS "refundedPaisa"
+         FROM "AccountTransaction"
+         WHERE "organizationId" = $1 AND "referenceType" = 'SALES_RETURN' AND "direction" = -1
+         GROUP BY "referenceId"
+       ) rt ON rt."referenceId" = sr."id"
+       WHERE sr."organizationId" = $1 AND sr."saleId" IS NULL AND sr."customerId" = ANY($2::text[])
+       GROUP BY sr."customerId"`,
+      [orgId, uniqueIds]
+    ),
+  ]);
+
+  const saleDueBy = new Map(saleDueRows.map((r) => [r.partyId, Number(r.due || 0)]));
+  const purchDueBy = new Map(purchDueRows.map((r) => [r.partyId, Number(r.due || 0)]));
+  const unallocReceiptBy = new Map<string, number>();
+  const unallocPayBy = new Map<string, number>();
+  for (const r of unallocRows) {
+    if (r.direction === "RECEIPT") unallocReceiptBy.set(r.partyId, Number(r.unalloc || 0));
+    else if (r.direction === "PAYMENT") unallocPayBy.set(r.partyId, Number(r.unalloc || 0));
+  }
+  const unlinkedRetBy = new Map(unlinkedRetRows.map((r) => [r.partyId, Number(r.credit || 0)]));
+
+  for (const pt of partyRows) {
+    const opening = Number(pt.openingPaisa || 0);
+    const openingRecv = !pt.openingIsPayable ? opening : 0;
+    const openingPay = pt.openingIsPayable ? opening : 0;
+    const receivablePaisa = Math.max(
+      0,
+      openingRecv + (saleDueBy.get(pt.id) ?? 0) - (unallocReceiptBy.get(pt.id) ?? 0) - (unlinkedRetBy.get(pt.id) ?? 0)
+    );
+    const payablePaisa = Math.max(
+      0,
+      openingPay + (purchDueBy.get(pt.id) ?? 0) - (unallocPayBy.get(pt.id) ?? 0)
+    );
+    map.set(pt.id, { receivablePaisa, payablePaisa });
+  }
+  return map;
+}
+
 financeRouter.get(
   "/payments",
   requireAuth,
@@ -117,15 +196,24 @@ financeRouter.get(
         countParams
       ),
     ]);
+    const balanceMap = await computePartyBalancesMap(
+      req.authUser.orgId,
+      rows.map((p) => String(p.partyId))
+    );
     const receiptsPaisa = Number(summaryRow?.receiptsPaisa ?? 0);
     const payoutsPaisa = Number(summaryRow?.payoutsPaisa ?? 0);
     return res.json({
-      payments: rows.map((p) =>
-        serialize({
+      payments: rows.map((p) => {
+        const bal = balanceMap.get(String(p.partyId)) ?? { receivablePaisa: 0, payablePaisa: 0 };
+        const partyBalancePaisa = p.direction === "RECEIPT" ? bal.receivablePaisa : bal.payablePaisa;
+        return serialize({
           ...p,
+          partyReceivablePaisa: bal.receivablePaisa,
+          partyPayablePaisa: bal.payablePaisa,
+          partyBalancePaisa,
           party: { id: p.partyId, slug: p.partySlug, name: p.partyName, code: p.partyCode, type: p.partyType },
-        })
-      ),
+        });
+      }),
       pagination: buildPagination(Number(countRow?.total ?? rows.length), page, limit),
       summary: {
         receiptsPaisa,
@@ -154,7 +242,7 @@ financeRouter.get(
     );
     if (!pay) throw notFound("Payment record not found");
 
-    const [org, allocRows] = await Promise.all([
+    const [org, allocRows, partyBalMap] = await Promise.all([
       queryOne<{ name: string; address: string | null; phone: string | null }>(
         `SELECT "name","address","phone" FROM "Organization" WHERE "id" = $1`,
         [orgId]
@@ -167,7 +255,11 @@ financeRouter.get(
          WHERE pa."paymentId" = $1`,
         [pay.id]
       ),
+      computePartyBalancesMap(orgId, [String(pay.partyId)]),
     ]);
+
+    const bal = partyBalMap.get(String(pay.partyId)) ?? { receivablePaisa: 0, payablePaisa: 0 };
+    const remainingBalancePaisa = pay.direction === "RECEIPT" ? bal.receivablePaisa : bal.payablePaisa;
 
     const pdfBuffer = await generatePaymentReceiptPdf({
       org: { name: org?.name ?? "MillBooks Flour Mill", address: org?.address, phone: org?.phone },
@@ -176,6 +268,7 @@ financeRouter.get(
         payDate: String(pay.payDate).slice(0, 10),
         direction: pay.direction,
         amountPaisa: Number(pay.amountPaisa ?? 0),
+        remainingBalancePaisa,
         method: pay.method ?? "Cash",
         reference: pay.reference,
         notes: pay.notes,

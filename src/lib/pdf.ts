@@ -77,12 +77,49 @@ const DARK = rgb(0.18, 0.18, 0.18);
 const MUTED = rgb(0.45, 0.45, 0.45);
 const BORDER = rgb(0.82, 0.82, 0.82);
 
-function resolveTextAndFont(text: string, font: PDFFont, bnFont?: PDFFont | null): { safe: string; activeFont: PDFFont } {
-  const raw = pdfSafe(text, Boolean(bnFont));
-  if (bnFont && HAS_NON_LATIN.test(raw)) {
-    return { safe: raw, activeFont: bnFont };
+const BENGALI_RUN = /([\u0980-\u09FF]+|[^\u0980-\u09FF]+)/g;
+const IS_BENGALI = /[\u0980-\u09FF]/;
+
+function splitScriptRuns(raw: string, font: PDFFont, bnFont?: PDFFont | null): Array<{ text: string; font: PDFFont }> {
+  if (!bnFont || !IS_BENGALI.test(raw)) {
+    const clean = raw.replace(/[^\x20-\x7E\xA0-\xFF]/g, "");
+    return clean ? [{ text: clean, font }] : [];
   }
-  return { safe: pdfSafe(raw, false), activeFont: font };
+  const parts = raw.match(BENGALI_RUN) ?? [];
+  const runs: Array<{ text: string; font: PDFFont }> = [];
+  for (const part of parts) {
+    if (IS_BENGALI.test(part)) {
+      runs.push({ text: part, font: bnFont });
+    } else {
+      const latin = part.replace(/[^\x20-\x7E\xA0-\xFF]/g, "");
+      if (latin) runs.push({ text: latin, font });
+    }
+  }
+  return runs;
+}
+
+function measureRunsWidth(runs: Array<{ text: string; font: PDFFont }>, size: number): number {
+  let w = 0;
+  for (const r of runs) w += r.font.widthOfTextAtSize(r.text, size);
+  return w;
+}
+
+function clipRuns(raw: string, maxWidth: number, size: number, font: PDFFont, bnFont?: PDFFont | null): Array<{ text: string; font: PDFFont }> {
+  let s = raw;
+  let runs = splitScriptRuns(s, font, bnFont);
+  while (s.length > 1 && measureRunsWidth(runs, size) > maxWidth) {
+    s = s.slice(0, -1);
+    runs = splitScriptRuns(s, font, bnFont);
+  }
+  return runs;
+}
+
+function drawRuns(page: PDFPage, runs: Array<{ text: string; font: PDFFont }>, startX: number, y: number, size: number, color = DARK) {
+  let x = startX;
+  for (const r of runs) {
+    page.drawText(r.text, { x, y, size, font: r.font, color });
+    x += r.font.widthOfTextAtSize(r.text, size);
+  }
 }
 
 function drawRight(
@@ -96,14 +133,10 @@ function drawRight(
   maxWidth?: number,
   bnFont?: PDFFont | null
 ) {
-  let { safe, activeFont } = resolveTextAndFont(text, font, bnFont);
-  if (maxWidth && maxWidth > 0) {
-    while (safe.length > 1 && activeFont.widthOfTextAtSize(safe, size) > maxWidth) {
-      safe = safe.slice(0, -1);
-    }
-  }
-  const w = activeFont.widthOfTextAtSize(safe, size);
-  page.drawText(safe, { x: rightX - w, y, size, font: activeFont, color });
+  const raw = pdfSafe(text, Boolean(bnFont));
+  const runs = maxWidth && maxWidth > 0 ? clipRuns(raw, maxWidth, size, font, bnFont) : splitScriptRuns(raw, font, bnFont);
+  const w = measureRunsWidth(runs, size);
+  drawRuns(page, runs, rightX - w, y, size, color);
 }
 
 function drawClipped(
@@ -117,11 +150,9 @@ function drawClipped(
   color = DARK,
   bnFont?: PDFFont | null
 ) {
-  let { safe, activeFont } = resolveTextAndFont(text, font, bnFont);
-  while (safe.length > 1 && activeFont.widthOfTextAtSize(safe, size) > maxWidth) {
-    safe = safe.slice(0, -1);
-  }
-  page.drawText(safe, { x, y, size, font: activeFont, color });
+  const raw = pdfSafe(text, Boolean(bnFont));
+  const runs = clipRuns(raw, maxWidth, size, font, bnFont);
+  drawRuns(page, runs, x, y, size, color);
 }
 
 export interface InvoicePdfInput {
@@ -365,6 +396,7 @@ export interface PaymentReceiptPdfInput {
     payDate: string;
     direction: string;
     amountPaisa: number;
+    remainingBalancePaisa?: number;
     method: string;
     reference?: string | null;
     notes?: string | null;
@@ -454,6 +486,16 @@ export async function generatePaymentReceiptPdf(input: PaymentReceiptPdfInput): 
     color: BLACK,
   });
   drawRight(page, fmtMoney(input.payment.amountPaisa, 2), rightX - 12, y - 1, 13.5, bold, BLACK, 165);
+
+  if (typeof input.payment.remainingBalancePaisa === "number") {
+    const rem = Math.max(0, Number(input.payment.remainingBalancePaisa));
+    const balLabel = isReceipt ? "Current Remaining Receivable (Due)" : "Current Remaining Payable (Due)";
+    const balValue = rem > 0 ? fmtMoney(rem, 2) : "BDT 0.00 (Settled)";
+    y -= 32;
+    page.drawText(balLabel, { x: margin + 6, y, size: 9, font, color: MUTED });
+    drawRight(page, balValue, rightX - 6, y, 9.5, bold, BLACK, 190);
+    page.drawLine({ start: { x: margin, y: y - 8 }, end: { x: rightX, y: y - 8 }, thickness: 0.35, color: BORDER });
+  }
 
   if (input.payment.allocations && input.payment.allocations.length > 0) {
     y -= 38;

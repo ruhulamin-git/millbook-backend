@@ -528,8 +528,15 @@ investorsRouter.post(
       if (!investor) throw notFound("Investor not found");
       await requireOrgAccount(tx, orgId, data.accountId);
       const agr = await query<any>(`SELECT * FROM "InvestorPayoutAgreement" WHERE "organizationId" = $1 AND "investorId" = $2 ORDER BY "effectiveFrom" DESC`, [orgId, data.investorId], tx);
-      const periodStart = businessDate(`${data.year}-${String(data.month).padStart(2, "0")}-01`);
-      const active = agr.find((a) => new Date(a.effectiveFrom) <= periodStart && (!a.effectiveTo || new Date(a.effectiveTo) >= periodStart));
+      const pad2 = (n: number) => String(n).padStart(2, "0");
+      const lastDay = new Date(Date.UTC(data.year, data.month, 0)).getUTCDate();
+      const periodStartIso = `${data.year}-${pad2(data.month)}-01`;
+      const periodEndIso = `${data.year}-${pad2(data.month)}-${pad2(lastDay)}`;
+      const active = agr.find((a) => {
+        const fromIso = String(a.effectiveFrom).slice(0, 10);
+        const toIso = a.effectiveTo ? String(a.effectiveTo).slice(0, 10) : null;
+        return fromIso <= periodEndIso && (!toIso || toIso >= periodStartIso);
+      });
       const due = active ? Number(active.monthlyPaisa) : 0;
 
       const existing = await queryOne<any>(
@@ -555,8 +562,8 @@ investorsRouter.post(
       const status = effectiveDue > 0 ? (newPaid >= effectiveDue ? "PAID" : "PARTIAL") : newPaid > 0 ? "PAID" : "DUE";
       const payout = existing
         ? await queryOne<any>(
-            `UPDATE "InvestorPayout" SET "paidPaisa" = $1, "payDate" = $2::date, "method" = $3, "accountId" = $4, "reference" = $5, "notes" = $6, "status" = $7::"PayoutStatus" WHERE "id" = $8 RETURNING *`,
-            [newPaid, payDateStr, data.method ?? null, data.accountId || null, data.reference ?? null, data.notes ?? null, status, existing.id],
+            `UPDATE "InvestorPayout" SET "duePaisa" = $1, "paidPaisa" = $2, "payDate" = $3::date, "method" = $4, "accountId" = $5, "reference" = $6, "notes" = $7, "status" = $8::"PayoutStatus" WHERE "id" = $9 RETURNING *`,
+            [effectiveDue, newPaid, payDateStr, data.method ?? null, data.accountId || null, data.reference ?? null, data.notes ?? null, status, existing.id],
             tx
           )
         : await queryOne<any>(
